@@ -24,8 +24,8 @@
 #                           system heap, CPU digests), after every scan
 #   secure-decode-matches   the TA's frame digests equal the clear ones
 #   nonsecure-session-refused   the secure pipeline without the secure
-#                           session control fails (the driver refuses
-#                           protected buffers in a normal session)
+#                           session control fails within 60 s (protected
+#                           buffers are refused to a normal session)
 #   secure-session-unprotected-refused   a secure session with buffers of
 #                           ordinary memory (system heap) fails: the secure
 #                           context banks map only protected memory
@@ -145,25 +145,46 @@ check_return "clear-decode"
 [ -s "${OUTPUT}/secure.sha256" ] && cmp "${OUTPUT}/secure.sha256" "${OUTPUT}/clear.sha256"
 check_return "secure-decode-matches"
 
+# A refusal must come at once: a pipeline still running after 60 s is
+# killed (rc 124) and fails the case. BusyBox has no timeout(1).
+bounded() {
+    secs="$1"; log="$2"; shift 2
+    "$@" > "${log}" 2>&1 &
+    bpid=$!
+    n=0
+    while kill -0 "${bpid}" 2> /dev/null; do
+        if [ "${n}" -ge "${secs}" ]; then
+            kill -9 "${bpid}"
+            wait "${bpid}"
+            return 124
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+    wait "${bpid}"
+}
+
 # shellcheck disable=SC2086
-"${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 60 "${OUTPUT}/nonsecure.log" "${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" ! \
-    secviddigestsink location="${OUTPUT}/nonsecure.sha256" > "${OUTPUT}/nonsecure.log" 2>&1
+    secviddigestsink location="${OUTPUT}/nonsecure.sha256"
 rc=$?
 cat "${OUTPUT}/nonsecure.log"
-[ "${rc}" -ne 0 ]
+info_msg "non-secure session with protected buffers: rc ${rc}"
+[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
 check_return "nonsecure-session-refused"
 
 # A secure session fed ordinary memory: the IOMMU maps only protected
 # memory on the secure context banks, so the buffers fail to map.
 # shellcheck disable=SC2086
-"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 60 "${OUTPUT}/secure-unprotected.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system \
     extra-controls="c,secure_session=1" ! \
-    fakesink > "${OUTPUT}/secure-unprotected.log" 2>&1
+    fakesink
 rc=$?
 cat "${OUTPUT}/secure-unprotected.log"
-[ "${rc}" -ne 0 ]
+info_msg "secure session with ordinary memory: rc ${rc}"
+[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
 check_return "secure-session-unprotected-refused"
 
 # shellcheck disable=SC2086
