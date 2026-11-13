@@ -26,6 +26,9 @@
 #   nonsecure-session-refused   the secure pipeline without the secure
 #                           session control fails (the driver refuses
 #                           protected buffers in a normal session)
+#   secure-session-unprotected-refused   a secure session with buffers of
+#                           ordinary memory (system heap) fails: the secure
+#                           context banks map only protected memory
 #   dma-heap-missing-refused, dma-heap-needs-import   capture-dma-heap
 #                           with a heap that does not exist, or with
 #                           capture-io-mode=mmap, fails
@@ -150,6 +153,18 @@ rc=$?
 cat "${OUTPUT}/nonsecure.log"
 [ "${rc}" -ne 0 ]
 check_return "nonsecure-session-refused"
+
+# A secure session fed ordinary memory: the IOMMU maps only protected
+# memory on the secure context banks, so the buffers fail to map.
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system \
+    extra-controls="c,secure_session=1" ! \
+    fakesink > "${OUTPUT}/secure-unprotected.log" 2>&1
+rc=$?
+cat "${OUTPUT}/secure-unprotected.log"
+[ "${rc}" -ne 0 ]
+check_return "secure-session-unprotected-refused"
 
 # shellcheck disable=SC2086
 "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
