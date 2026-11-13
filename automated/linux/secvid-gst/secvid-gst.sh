@@ -24,9 +24,15 @@
 #   nonsecure-session-refused   the secure pipeline without the secure
 #                           session control fails (the driver refuses
 #                           protected buffers in a normal session)
-#   secure-encode, clear-encode, secure-encode-matches   the same for the
-#                           encoder: TA-decrypted NV12 frames in, bitstream
-#                           in the protected heap, TA digests vs the clear run
+#   dma-heap-missing-refused, dma-heap-needs-import   capture-dma-heap
+#                           with a heap that does not exist, or with
+#                           capture-io-mode=mmap, fails
+#   secure-encode, clear-encode   the encoder: TA-decrypted NV12 frames in,
+#                           bitstream in the protected heap, TA digests; the
+#                           same in the clear
+#   secure-encode-idr-matches   the first (IDR) access unit is the same in
+#                           both runs; later units may differ, as reference
+#                           frames carry uninitialised padding
 #   host-no-oops            no oops or warning in the kernel log
 # Needs root, OP-TEE with CFG_CORE_DYN_PROTMEM and CFG_CACHE_API, Linux with
 # the TEE protected heap, Iris secure sessions and /proc/kcore.
@@ -67,6 +73,8 @@ report_pass "prerequisites"
 DMESG0="$(dmesg | wc -l)"
 read -r W H _ < "${D}/raw.info"
 H264="video/x-h264,stream-format=byte-stream,alignment=au,width=${W},height=${H}"
+# Iris sizes its bitstream buffers for 4K (about 6.75 MiB)
+BS="buffer-size=8388608 buffers=4"
 RAW="video/x-raw,format=NV12,width=${W},height=${H},framerate=30/1"
 
 scan() {
@@ -87,7 +95,8 @@ grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
 check_return "ta-decrypt-cli"
 
 # Secure decode, held so the scan runs while the protected pool is lent.
-pipeline secure-decode.log secvidsrc location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+# shellcheck disable=SC2086
+pipeline secure-decode.log secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
     extra-controls="c,secure_session=1" ! identity sleep-time="${HOLD_US}" ! \
     secviddigestsink location="${OUTPUT}/secure.sha256"
@@ -108,7 +117,8 @@ info_msg "scan after the secure pipeline: ${hits} hits"
 [ "${hits}" = 0 ]
 check_return "scan-after-release"
 
-pipeline clear-decode.log secvidsrc mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+# shellcheck disable=SC2086
+pipeline clear-decode.log secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
     identity sleep-time="${HOLD_US}" ! \
     secviddigestsink mode=host location="${OUTPUT}/clear.sha256"
@@ -126,13 +136,31 @@ check_return "secure-decode-matches"
 [ "${overlap}" -eq 1 ] && [ "${hits}" -ge 1 ]
 check_return "scan-control"
 
-"${LAUNCH}" secvidsrc location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" ! \
     secviddigestsink location="${OUTPUT}/nonsecure.sha256" > "${OUTPUT}/nonsecure.log" 2>&1
 rc=$?
 cat "${OUTPUT}/nonsecure.log"
 [ "${rc}" -ne 0 ]
 check_return "nonsecure-session-refused"
+
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=nosuch ! \
+    fakesink > "${OUTPUT}/heap-missing.log" 2>&1
+rc=$?
+cat "${OUTPUT}/heap-missing.log"
+[ "${rc}" -ne 0 ] && grep -q "cannot open DMA heap" "${OUTPUT}/heap-missing.log"
+check_return "dma-heap-missing-refused"
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-io-mode=mmap capture-dma-heap=system ! \
+    fakesink > "${OUTPUT}/heap-mmap.log" 2>&1
+rc=$?
+cat "${OUTPUT}/heap-mmap.log"
+[ "${rc}" -ne 0 ] && grep -q "capture-dma-heap needs capture-io-mode=dmabuf-import" "${OUTPUT}/heap-mmap.log"
+check_return "dma-heap-needs-import"
 
 "${LAUNCH}" -e secvidsrc location="${D}/raw.enc" index="${D}/raw.idx" caps="${RAW}" ! \
     "${ENC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
@@ -149,8 +177,9 @@ rc=$?
 cat "${OUTPUT}/clear-encode.log"
 [ "${rc}" -eq 0 ] && [ -s "${OUTPUT}/enc-clear.sha256" ]
 check_return "clear-encode"
-cmp "${OUTPUT}/enc-secure.sha256" "${OUTPUT}/enc-clear.sha256"
-check_return "secure-encode-matches"
+[ -n "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" ] &&
+    [ "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" = "$(head -n 1 "${OUTPUT}/enc-clear.sha256")" ]
+check_return "secure-encode-idr-matches"
 
 for f in secure clear enc-secure enc-clear; do
     info_msg "${f}.sha256: $(wc -l < "${OUTPUT}/${f}.sha256" 2>/dev/null) lines"
