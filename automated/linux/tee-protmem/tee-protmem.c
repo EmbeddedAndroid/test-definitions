@@ -381,7 +381,7 @@ static void lend_test_cases(void)
 		lend_test_write("free", "1");
 
 	rc = lend_test_lend(FRAG_PAGES, mx);
-	ok = rc < 0 && rc != -EIO && !lend_test_status(&lent, &intact) && lent == 0;
+	ok = !lend_test_status(&lent, &intact) && rc < 0 && rc != -EIO && lent == 0;
 	fprintf(stderr, "lend of %d pages: %s\n", FRAG_PAGES, strerror(-rc));
 	result("frag-lend-refused", ok);
 	hits = lent ? -1 : kcore_scan(mx);
