@@ -2,10 +2,12 @@
 /*
  * Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
  *
- * kcore-scan <marker.x>: counts a 32-byte marker in every RAM segment of
- * /proc/kcore and prints "hits <n>". marker.x holds the marker XORed with
- * 0xa5 and the match runs in the XOR domain, so the plain marker is never
- * stored where the scan could find its own copy. kcore reads RAM with
+ * kcore-scan <marker.x> [plant]: counts a 32-byte marker in every RAM
+ * segment of /proc/kcore and prints "hits <n>". With "plant" it first
+ * writes the marker at the start of each page of a 2 MiB buffer of its
+ * own (the control: at least 512 hits), and clears it afterwards.
+ * marker.x holds the marker XORed with 0xa5 and the match runs in the XOR
+ * domain, so the plain marker is not stored anywhere else. kcore reads RAM with
  * copy_from_kernel_nofault(), so pages the host stage-2 no longer maps
  * read as zeros instead of faulting the scan.
  */
@@ -16,21 +18,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define MARKER_LEN	32
 #define CHUNK		(1UL << 20)
+#define PLANT_LEN	(2UL << 20)
+#define PAGE		4096UL
 
 int main(int argc, char **argv)
 {
 	uint8_t marker_x[MARKER_LEN], *buf = malloc(CHUNK);
+	volatile uint8_t *plant = NULL;
 	unsigned long scanned = 0;
 	Elf64_Ehdr eh;
 	Elf64_Phdr *ph;
 	long hits = 0;
 	int fd, mfd;
 
-	if (argc != 2 || !buf)
+	if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "plant")) || !buf)
 		return 2;
 	mfd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (mfd < 0 || read(mfd, marker_x, MARKER_LEN) != MARKER_LEN) {
@@ -38,6 +44,15 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	close(mfd);
+	if (argc == 3) {
+		plant = mmap(NULL, PLANT_LEN, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		if (plant == MAP_FAILED)
+			return 2;
+		for (unsigned long p = 0; p < PLANT_LEN; p += PAGE)
+			for (int k = 0; k < MARKER_LEN; k++)
+				plant[p + k] = marker_x[k] ^ 0xa5;
+	}
 	fd = open("/proc/kcore", O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || pread(fd, &eh, sizeof(eh), 0) != sizeof(eh)) {
 		fprintf(stderr, "/proc/kcore: %s\n", strerror(errno));
@@ -74,5 +89,10 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "kcore: scanned %lu MiB of RAM\n", scanned >> 20);
 	printf("hits %ld\n", hits);
+	if (plant) {
+		for (unsigned long p = 0; p < PLANT_LEN; p++)
+			plant[p] = 0;
+		munmap((void *)plant, PLANT_LEN);
+	}
 	return 0;
 }

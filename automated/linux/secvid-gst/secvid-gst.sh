@@ -6,9 +6,6 @@
 # capture-dma-heap property) and the optee_examples secvid TA and elements
 # (./secvid) decode and encode with Iris in protected DMA-bufs. Cases:
 #   prerequisites           the trees, the data and an Iris decoder/encoder
-#   ta-decrypt-cli          optee_example_secvid: the TA refuses non-secure
-#                           output, its digests of the decrypted access
-#                           units match the build-time ones
 #   secure-decode           secvidsrc (TA decrypts into the protected heap)
 #                           ! Iris decoder in a secure session, frames in the
 #                           protected heap ! secviddigestsink (TA digests)
@@ -16,11 +13,16 @@
 #                           pipeline runs does not find the plaintext marker
 #   scan-after-release      the same scan after the pipeline ended and the
 #                           protected pool went back to the host
+#   protected-scrubbed-on-release   the TA decrypts only the unit with the
+#                           marker, the program exits and the pool goes back
+#                           to the host: the scan must not find the marker
+#                           (nothing may be left in reclaimed memory)
+#   ta-decrypt-cli          optee_example_secvid: the TA refuses non-secure
+#                           output, its digests of the decrypted access
+#                           units match the build-time ones
 #   clear-decode            the same decode in the clear (XOR-stored clip,
-#                           system heap, CPU digests)
+#                           system heap, CPU digests), after every scan
 #   secure-decode-matches   the TA's frame digests equal the clear ones
-#   scan-control            the scan finds the marker while the clear
-#                           pipeline runs (the probe works)
 #   nonsecure-session-refused   the secure pipeline without the secure
 #                           session control fails (the driver refuses
 #                           protected buffers in a normal session)
@@ -33,6 +35,8 @@
 #   secure-encode-idr-matches   the first (IDR) access unit is the same in
 #                           both runs; later units may differ, as reference
 #                           frames carry uninitialised padding
+#   scan-control            the scan finds the marker kcore-scan plants in
+#                           512 pages of its own memory (the probe works)
 #   host-no-oops            no oops or warning in the kernel log
 # Needs root, OP-TEE with CFG_CORE_DYN_PROTMEM and CFG_CACHE_API, Linux with
 # the TEE protected heap, Iris secure sessions and /proc/kcore.
@@ -89,12 +93,8 @@ pipeline() {
     GPID=$!
 }
 
-./secvid/bin/optee_example_secvid "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
-grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
-    grep -E '^[0-9]+ [0-9a-f]{64}$' "${OUTPUT}/cli.txt" | cmp -s - "${D}/au.sha256"
-check_return "ta-decrypt-cli"
-
-# Secure decode, held so the scan runs while the protected pool is lent.
+# The scans come first, before any clear run puts the plaintext in host
+# memory. Secure decode, held so the scan runs while the pool is lent.
 # shellcheck disable=SC2086
 pipeline secure-decode.log secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
@@ -117,24 +117,30 @@ info_msg "scan after the secure pipeline: ${hits} hits"
 [ "${hits}" = 0 ]
 check_return "scan-after-release"
 
-# shellcheck disable=SC2086
-pipeline clear-decode.log secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
-    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
-    identity sleep-time="${HOLD_US}" ! \
-    secviddigestsink mode=host location="${OUTPUT}/clear.sha256"
-sleep 5
+# Only the access unit with the marker: the TA decrypts it into a
+# protected buffer, the program exits, the pool goes back to the host.
+head -n 1 "${D}/clip.idx" > "${OUTPUT}/au0.idx"
+./secvid/bin/optee_example_secvid "${D}/clip.enc" "${OUTPUT}/au0.idx" > "${OUTPUT}/cli-au0.txt" 2>&1
 hits="$(scan)"
-kill -0 "${GPID}" 2> /dev/null && overlap=1 || overlap=0
-wait "${GPID}"
+info_msg "scan after a one-unit decrypt and release: ${hits} hits"
+[ "${hits}" = 0 ]
+check_return "protected-scrubbed-on-release"
+
+./secvid/bin/optee_example_secvid "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
+grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
+    grep -E '^[0-9]+ [0-9a-f]{64}$' "${OUTPUT}/cli.txt" | cmp -s - "${D}/au.sha256"
+check_return "ta-decrypt-cli"
+
+# shellcheck disable=SC2086
+"${LAUNCH}" -e secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
+    secviddigestsink mode=host location="${OUTPUT}/clear.sha256" > "${OUTPUT}/clear-decode.log" 2>&1
 rc=$?
 cat "${OUTPUT}/clear-decode.log"
-info_msg "clear decode rc ${rc}, scan hits ${hits}, overlap ${overlap}"
 [ "${rc}" -eq 0 ]
 check_return "clear-decode"
 [ -s "${OUTPUT}/secure.sha256" ] && cmp "${OUTPUT}/secure.sha256" "${OUTPUT}/clear.sha256"
 check_return "secure-decode-matches"
-[ "${overlap}" -eq 1 ] && [ "${hits}" -ge 1 ]
-check_return "scan-control"
 
 # shellcheck disable=SC2086
 "${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
@@ -180,6 +186,11 @@ check_return "clear-encode"
 [ -n "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" ] &&
     [ "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" = "$(head -n 1 "${OUTPUT}/enc-clear.sha256")" ]
 check_return "secure-encode-idr-matches"
+
+hits="$(./kcore-scan "${D}/marker.x" plant 2>> "${OUTPUT}/scan.log" | sed 's/^hits //')"
+info_msg "control scan with the marker planted in 512 pages: ${hits} hits"
+[ "${hits}" -ge 512 ]
+check_return "scan-control"
 
 for f in secure clear enc-secure enc-clear; do
     info_msg "${f}.sha256: $(wc -l < "${OUTPUT}/${f}.sha256" 2>/dev/null) lines"
