@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: secvid-gst
+    description: "Secure media pipeline with GStreamer: the optee_examples
+                  secvid TA decrypts an H.264 clip into TEE protected-heap
+                  DMA-bufs, the Iris decoder decodes it in a secure session
+                  into protected frames (v4l2 capture-dma-heap), the TA
+                  digests the frames; a /proc/kcore scan during playback
+                  finds no plaintext; a clear run gives the reference
+                  digests and the scan control; the encoder the same way."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    devices:
+        - eliza-evk-emmc
+
+params:
+    HOLD_US: "4000000"
+
+run:
+    steps:
+        - cd ./automated/linux/secvid-gst/
+        - HOLD_US="${HOLD_US}" ./secvid-gst.sh
+        - ../../utils/send-to-lava.sh ./output/result.txt
