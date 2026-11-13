@@ -74,7 +74,7 @@ DMESG0="$(dmesg | wc -l)"
 read -r W H _ < "${D}/raw.info"
 H264="video/x-h264,stream-format=byte-stream,alignment=au,width=${W},height=${H}"
 # Iris sizes its bitstream buffers for 4K (about 6.75 MiB)
-BS="buffer-size=8388608 buffers=4"
+BS="buffer-size=8388608"
 RAW="video/x-raw,format=NV12,width=${W},height=${H},framerate=30/1"
 
 scan() {
