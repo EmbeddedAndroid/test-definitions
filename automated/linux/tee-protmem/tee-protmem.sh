@@ -41,7 +41,9 @@ cat "${OUTPUT}/tee-protmem.log"
 for c in heap-present protected-alloc protected-mmap-denied system-mmap \
          system-register-fd-refused protected-register-fd ta-refuses-ns-output \
          secure-decrypt protected-host-read-hidden kcore-scan-control \
-         protected-data-intact protected-data-evict; do
+         protected-data-intact protected-data-evict ranges-lend \
+         ranges-lend-hidden ranges-lend-reclaim ranges-lend-visible \
+         frag-lend-refused frag-lend-pages-usable; do
     grep -q "^${c} " "${RESULT_FILE}" || report_fail "${c}"
 done
 dmesg | tail -n "+$((DMESG0 + 1))"

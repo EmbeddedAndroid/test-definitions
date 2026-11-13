@@ -31,6 +31,26 @@
  *                          left dirty before the lend is written back
  *                          over the TA's data
  *
+ * With the test-only debugfs hook ffa_lend_test (Linux test kernels only,
+ * not upstream), lends of scattered pages to OP-TEE as single-page
+ * constituents (16 bytes of descriptor each, the TX buffer is 4 KiB), each
+ * page starting with a fresh random marker:
+ *
+ *   ranges-lend            <RANGES_PAGES> pages in one fragment are lent
+ *   ranges-lend-hidden     the kcore scan finds none of the markers
+ *   ranges-lend-reclaim    FFA_MEM_RECLAIM of the handle succeeds and every
+ *                          page still starts with its marker
+ *   ranges-lend-visible    after the reclaim the scan finds the marker in
+ *                          every page again (the probe sees those pages)
+ *   frag-lend-refused      a lend of <FRAG_PAGES> pages, which needs
+ *                          FFA_MEM_FRAG_TX, is refused (pKVM does not take
+ *                          fragmented lends)
+ *   frag-lend-pages-usable after the refusal every page still holds its
+ *                          marker and the scan finds them all: nothing was
+ *                          left unmapped from the host
+ *
+ * Without the hook these report skip.
+ *
  * When the data does not match, the TA's check command reports how many
  * 64-byte lines differ and how many of those are all zero (never what
  * they hold).
@@ -52,6 +72,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <unistd.h>
 #include <linux/dma-heap.h>
 #include <linux/tee.h>
@@ -67,6 +88,9 @@
 #define SECVID_CMD_CHECK	2
 #define EVICT_LEN	(128UL << 20)
 #define TEE_ERROR_SECURITY	0xffff000f
+#define LEND_TEST	"/sys/kernel/debug/ffa_lend_test"
+#define RANGES_PAGES	128
+#define FRAG_PAGES	1024
 
 /* 1b7d45ae-0f97-4ee8-bdeb-f05a852de180, octets in RFC 4122 order */
 static const uint8_t secvid_uuid[16] = {
@@ -268,6 +292,106 @@ static long kcore_scan(const uint8_t *marker_x)
 	return hits;
 }
 
+static int lend_test_write(const char *file, const char *val)
+{
+	char path[128];
+	int fd, rc;
+
+	snprintf(path, sizeof(path), LEND_TEST "/%s", file);
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	rc = write(fd, val, strlen(val)) < 0 ? -errno : 0;
+	close(fd);
+	if (rc)
+		fprintf(stderr, "%s: %s\n", path, strerror(-rc));
+	return rc;
+}
+
+static int lend_test_status(unsigned int *lent, unsigned int *intact)
+{
+	char buf[256] = { 0 };
+	int fd = open(LEND_TEST "/status", O_RDONLY | O_CLOEXEC);
+	ssize_t r;
+
+	if (fd < 0)
+		return -1;
+	r = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	fprintf(stderr, "ffa_lend_test: %s", buf);
+	if (!strstr(buf, " lent ") || !strstr(buf, " intact "))
+		return -1;
+	*lent = strtoul(strstr(buf, " lent ") + 6, NULL, 0);
+	*intact = strtoul(strstr(buf, " intact ") + 8, NULL, 0);
+	return 0;
+}
+
+/* Lend <pages> fresh pages, each starting with a new random marker. */
+static int lend_test_lend(unsigned int pages, uint8_t *mx)
+{
+	char arg[16 + 2 * MARKER_LEN + 2];
+	int n;
+
+	if (getrandom(mx, MARKER_LEN, 0) != MARKER_LEN) {
+		perror("getrandom");
+		return -EIO;
+	}
+	n = snprintf(arg, sizeof(arg), "%u ", pages);
+	for (int k = 0; k < MARKER_LEN; k++)
+		n += snprintf(arg + n, sizeof(arg) - n, "%02x", mx[k]);
+	return lend_test_write("lend", arg);
+}
+
+/* The ranges-lend and frag-lend cases (see the top of the file). */
+static void lend_test_cases(void)
+{
+	static const char *const cases[] = {
+		"ranges-lend", "ranges-lend-hidden", "ranges-lend-reclaim",
+		"ranges-lend-visible", "frag-lend-refused", "frag-lend-pages-usable",
+	};
+	uint8_t mx[MARKER_LEN];
+	unsigned int lent = 0, intact = 0;
+	long hits;
+	int rc, ok;
+
+	if (access(LEND_TEST "/lend", W_OK)) {
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+			printf("%s skip\n", cases[i]);
+		fflush(stdout);
+		return;
+	}
+
+	ok = !lend_test_lend(RANGES_PAGES, mx) && !lend_test_status(&lent, &intact) && lent == 1;
+	result("ranges-lend", ok);
+	if (ok) {
+		hits = kcore_scan(mx);
+		result("ranges-lend-hidden", hits == 0);
+		ok = !lend_test_write("reclaim", "1") && !lend_test_status(&lent, &intact) &&
+		     lent == 0 && intact == RANGES_PAGES;
+		result("ranges-lend-reclaim", ok);
+		hits = lent ? -1 : kcore_scan(mx);
+		result("ranges-lend-visible", hits >= RANGES_PAGES);
+	} else {
+		for (size_t i = 1; i < 4; i++)
+			result(cases[i], 0);
+	}
+	if (!lent)
+		lend_test_write("free", "1");
+
+	rc = lend_test_lend(FRAG_PAGES, mx);
+	ok = rc < 0 && rc != -EIO && !lend_test_status(&lent, &intact) && lent == 0;
+	fprintf(stderr, "lend of %d pages: %s\n", FRAG_PAGES, strerror(-rc));
+	result("frag-lend-refused", ok);
+	hits = lent ? -1 : kcore_scan(mx);
+	result("frag-lend-pages-usable", !lent && intact == FRAG_PAGES && hits >= FRAG_PAGES);
+	if (lent)
+		lend_test_write("reclaim", "1");
+	else
+		lend_test_write("free", "1");
+}
+
 int main(int argc, char **argv)
 {
 	size_t enc_len, ref_len, info_len, mk_len;
@@ -462,5 +586,6 @@ int main(int argc, char **argv)
 	fprintf(stderr, "evict: %ld of %ld rounds lost data (sink %llu)\n", bad, rounds,
 		(unsigned long long)sink);
 	result("protected-data-evict", !bad);
+	lend_test_cases();
 	return 0;
 }
