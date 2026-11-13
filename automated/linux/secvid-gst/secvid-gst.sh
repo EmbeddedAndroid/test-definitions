@@ -33,8 +33,8 @@
 #                           bitstream in the protected heap, TA digests; the
 #                           same in the clear
 #   secure-encode-idr-matches   the first (IDR) access unit is the same in
-#                           both runs; later units may differ, as reference
-#                           frames carry uninitialised padding
+#                           both runs; later units differ between sessions
+#                           (not root-caused), so only the IDR is compared
 #   scan-control            the scan finds the marker kcore-scan plants in
 #                           512 pages of its own memory (the probe works)
 #   host-no-oops            no oops or warning in the kernel log
