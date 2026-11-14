@@ -2,8 +2,8 @@ metadata:
     format: Lava-Test Test Definition 1.0
     name: tee-protmem-reclaim
     description: "A TEE protected-memory pool whose FF-A reclaim fails
-                  (forced with a DIAG kernel parameter: OP-TEE still holds
-                  it and answers FFA_DENIED) stays allocated instead of
+                  (forced with a DIAG kernel parameter: the reclaim names a
+                  handle nobody owns, so the pool stays lent) stays allocated instead of
                   going back to the page allocator, and protected
                   allocations keep working."
     maintainer:

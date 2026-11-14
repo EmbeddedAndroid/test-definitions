@@ -3,11 +3,12 @@
 # Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
 #
 # A protected-memory pool whose FFA_MEM_RECLAIM fails must not go back to
-# the page allocator. Needs a DIAG kernel with the optee parameter
-# diag_skip_protmem_release (the next reclaim skips
-# OPTEE_FFA_RELEASE_PROTMEM, so OP-TEE answers FFA_DENIED) and no other
-# protected buffer alive. Cases:
-#   reclaim-baseline       a lend and reclaim leave CmaFree as it was
+# the DMA allocator. Needs a DIAG kernel with the optee parameter
+# diag_bad_protmem_reclaim (the next reclaim names a handle nobody owns, so
+# it fails and the pool stays lent to OP-TEE) and no other protected buffer
+# alive. CmaFree moves by a few MiB on its own, hence the 4096 kB margins.
+# Cases:
+#   reclaim-baseline       a lend and reclaim give CmaFree back (within 4096 kB)
 #   reclaim-fail-forced    the forced reclaim failed (dmesg)
 #   reclaim-fail-pages-kept  CmaFree stays at least <pool KiB> - 4096 lower
 #   reclaim-fail-warned    the kernel says it leaks the pool
@@ -20,7 +21,7 @@ OUTPUT="$(pwd)/output"
 RESULT_FILE="${OUTPUT}/result.txt"
 POOL_KIB="131072"
 SIZE="1048576"
-P="/sys/module/optee/parameters/diag_skip_protmem_release"
+P="/sys/module/optee/parameters/diag_bad_protmem_reclaim"
 
 while getopts "p:h" o; do
     case "$o" in
@@ -53,7 +54,7 @@ F0="$(cma_free)"
 rc=$?
 F1="$(cma_free)"
 info_msg "CmaFree before ${F0} kB, after a lend and reclaim ${F1} kB"
-[ "${rc}" -eq 0 ] && [ "${F1}" -eq "${F0}" ]
+[ "${rc}" -eq 0 ] && [ "${F1}" -ge "$((F0 - 4096))" ]
 check reclaim-baseline $?
 
 echo 1 > "${P}"
@@ -61,7 +62,7 @@ echo 1 > "${P}"
 F2="$(cma_free)"
 info_msg "CmaFree after the failed reclaim ${F2} kB ($((F1 - F2)) kB kept)"
 NEW="$(dmesg | tail -n "+$((DMESG0 + 1))")"
-echo "${NEW}" | grep -q "DIAG: not releasing protmem" && echo "${NEW}" | grep -q "mem_reclaim: "
+echo "${NEW}" | grep -q "DIAG: reclaiming protmem" && echo "${NEW}" | grep -q "mem_reclaim: "
 check reclaim-fail-forced $?
 [ "$((F1 - F2))" -ge "$((POOL_KIB - 4096))" ]
 check reclaim-fail-pages-kept $?
