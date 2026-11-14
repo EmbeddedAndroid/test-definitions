@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: tee-protmem-race
+    description: "Closing a protected buffer's tee_shm and dma-buf fds
+                  during a TA call that uses it (MODE mid) or after a TA
+                  call that failed (MODE err) releases the pool; a reclaim
+                  OP-TEE refuses must leave the pool allocated, with no
+                  refcount WARN and protected allocations still working."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    devices:
+        - eliza-evk-emmc
+
+params:
+    MODE: "mid"
+    POOL_KIB: "131072"
+    ROUNDS: "5"
+
+run:
+    steps:
+        - cd ./automated/linux/tee-protmem/
+        - ./tee-protmem-race.sh -m "${MODE}" -p "${POOL_KIB}" -r "${ROUNDS}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
