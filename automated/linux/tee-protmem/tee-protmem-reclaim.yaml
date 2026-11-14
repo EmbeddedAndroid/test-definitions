@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: tee-protmem-reclaim
+    description: "A TEE protected-memory pool whose FF-A reclaim fails
+                  (forced with a DIAG kernel parameter: OP-TEE still holds
+                  it and answers FFA_DENIED) stays allocated instead of
+                  going back to the page allocator, and protected
+                  allocations keep working."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    devices:
+        - eliza-evk-emmc
+
+params:
+    POOL_KIB: "131072"
+
+run:
+    steps:
+        - cd ./automated/linux/tee-protmem/
+        - ./tee-protmem-reclaim.sh -p "${POOL_KIB}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
