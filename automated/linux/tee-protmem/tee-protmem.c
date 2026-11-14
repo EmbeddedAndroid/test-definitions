@@ -51,6 +51,15 @@
  *
  * Without the hook these report skip.
  *
+ * With /sys/kernel/debug/kernel_page_tables (CONFIG_PTDUMP_DEBUGFS), the
+ * linear map of the host kernel, compared with a snapshot taken before the
+ * first protected buffer:
+ *
+ *   direct-map-lent-unmapped  while the pool is lent, at least the buffer
+ *                          size more of the linear map is invalid ("F")
+ *   direct-map-restored    after the last buffer is gone and the pool is
+ *                          reclaimed, the linear map is as before
+ *
  * When the data does not match, the TA's check command reports how many
  * 64-byte lines differ and how many of those are all zero (never what
  * they hold).
@@ -91,6 +100,8 @@
 #define LEND_TEST	"/sys/kernel/debug/ffa_lend_test"
 #define RANGES_PAGES	128
 #define FRAG_PAGES	1024
+#define PTDUMP		"/sys/kernel/debug/kernel_page_tables"
+#define PTDUMP_LINES	65536
 
 /* 1b7d45ae-0f97-4ee8-bdeb-f05a852de180, octets in RFC 4122 order */
 static const uint8_t secvid_uuid[16] = {
@@ -392,6 +403,71 @@ static void lend_test_cases(void)
 		lend_test_write("free", "1");
 }
 
+struct linmap {
+	unsigned long long valid, invalid;
+	char **lines;
+	int nr;
+};
+
+/*
+ * The "Linear Mapping" section of the kernel page table dump: bytes mapped
+ * valid and bytes present but invalid (flag "F", what set_direct_map_invalid
+ * leaves), and the lines themselves. Returns -1 without the dump.
+ */
+static int linmap_read(struct linmap *m)
+{
+	char line[512];
+	int in = 0;
+	FILE *f;
+
+	memset(m, 0, sizeof(*m));
+	f = fopen(PTDUMP, "r");
+	if (!f)
+		return -1;
+	m->lines = calloc(PTDUMP_LINES, sizeof(*m->lines));
+	while (m->lines && fgets(line, sizeof(line), f)) {
+		unsigned long long s, e;
+		char lvl[8], flag[8];
+
+		if (strstr(line, "Linear Mapping start")) {
+			in = 1;
+			continue;
+		}
+		if (strstr(line, "Linear Mapping end"))
+			break;
+		if (!in || sscanf(line, "0x%llx-0x%llx %*s %7s %7s", &s, &e, lvl, flag) != 4)
+			continue;
+		if (!strcmp(flag, "F"))
+			m->invalid += e - s;
+		else
+			m->valid += e - s;
+		if (m->nr < PTDUMP_LINES)
+			m->lines[m->nr++] = strdup(line);
+	}
+	fclose(f);
+	return m->lines ? 0 : -1;
+}
+
+/* Print the lines of @b that @a does not have. */
+static void linmap_diff(const struct linmap *a, const struct linmap *b, const char *what)
+{
+	for (int i = 0; i < b->nr; i++) {
+		int j;
+
+		for (j = 0; j < a->nr && strcmp(a->lines[j], b->lines[i]); j++)
+			;
+		if (j == a->nr)
+			fprintf(stderr, "linear map %s: %s", what, b->lines[i]);
+	}
+}
+
+static void linmap_free(struct linmap *m)
+{
+	for (int i = 0; i < m->nr; i++)
+		free(m->lines[i]);
+	free(m->lines);
+}
+
 int main(int argc, char **argv)
 {
 	size_t enc_len, ref_len, info_len, mk_len;
@@ -404,6 +480,8 @@ int main(int argc, char **argv)
 	long hits, rounds = 50, bad = 0;
 	volatile uint8_t *evict;
 	uint64_t sink = 0;
+	struct linmap lm0, lm1, lm2;
+	int have_lm;
 
 	if (argc < 2 || argc > 3 || (argc == 3 && (rounds = atol(argv[2])) <= 0)) {
 		fprintf(stderr, "usage: %s <data dir> [rounds]\n", argv[0]);
@@ -421,6 +499,9 @@ int main(int argc, char **argv)
 	}
 
 	result("heap-present", !access(PROT_HEAP, R_OK));
+	have_lm = !linmap_read(&lm0);
+	if (!have_lm)
+		fprintf(stderr, "%s: %s\n", PTDUMP, strerror(errno));
 	pfd = heap_alloc(PROT_HEAP, enc_len);
 	if (pfd < 0)
 		fprintf(stderr, "alloc from %s: %s\n", PROT_HEAP, strerror(errno));
@@ -428,6 +509,18 @@ int main(int argc, char **argv)
 	if (pfd < 0)
 		return 0;
 	errno = 0;
+	if (have_lm && !linmap_read(&lm1)) {
+		fprintf(stderr, "linear map before: %llu KiB valid, %llu KiB invalid; "
+			"lent: %llu KiB valid, %llu KiB invalid\n",
+			lm0.valid >> 10, lm0.invalid >> 10, lm1.valid >> 10, lm1.invalid >> 10);
+		linmap_diff(&lm0, &lm1, "while lent");
+		result("direct-map-lent-unmapped",
+		       lm1.invalid >= lm0.invalid + ((enc_len + 4095) & ~4095UL) &&
+		       lm0.valid - lm1.valid == lm1.invalid - lm0.invalid);
+		linmap_free(&lm1);
+	} else {
+		result("direct-map-lent-unmapped", 0);
+	}
 	result("protected-mmap-denied",
 	       mmap(NULL, enc_len, PROT_READ, MAP_SHARED, pfd, 0) == MAP_FAILED);
 	fprintf(stderr, "mmap of the protected buffer: %s\n", strerror(errno));
@@ -586,6 +679,17 @@ int main(int argc, char **argv)
 	fprintf(stderr, "evict: %ld of %ld rounds lost data (sink %llu)\n", bad, rounds,
 		(unsigned long long)sink);
 	result("protected-data-evict", !bad);
+	if (have_lm && !linmap_read(&lm2)) {
+		fprintf(stderr, "linear map after the reclaim: %llu KiB valid, %llu KiB invalid\n",
+			lm2.valid >> 10, lm2.invalid >> 10);
+		linmap_diff(&lm0, &lm2, "after the reclaim");
+		result("direct-map-restored", lm2.valid == lm0.valid && lm2.invalid == lm0.invalid);
+		linmap_free(&lm2);
+	} else {
+		result("direct-map-restored", 0);
+	}
+	if (have_lm)
+		linmap_free(&lm0);
 	lend_test_cases();
 	return 0;
 }

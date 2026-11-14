@@ -34,14 +34,16 @@ info_msg "cmdline: $(cat /proc/cmdline)"
 ls -l /dev/dma_heap/ /dev/tee* || true
 cp "./ta/${TA}" "${TA_DIR}/"
 grep -qsx tee-supplicant /proc/[0-9]*/comm || info_msg "tee-supplicant is not running"
+grep -qs " /sys/kernel/debug " /proc/mounts || mount -t debugfs none /sys/kernel/debug || true
 DMESG0="$(dmesg | wc -l)"
 ./tee-protmem ./data "${ROUNDS}" 2> "${OUTPUT}/tee-protmem.log" | tee -a "${RESULT_FILE}"
 cat "${OUTPUT}/tee-protmem.log"
 # tee-protmem stops at a setup error: no case may go unreported.
-for c in heap-present protected-alloc protected-mmap-denied system-mmap \
+for c in heap-present protected-alloc direct-map-lent-unmapped \
+         protected-mmap-denied system-mmap \
          system-register-fd-refused protected-register-fd ta-refuses-ns-output \
          secure-decrypt protected-host-read-hidden kcore-scan-control \
-         protected-data-intact protected-data-evict ranges-lend \
+         protected-data-intact protected-data-evict direct-map-restored ranges-lend \
          ranges-lend-hidden ranges-lend-reclaim ranges-lend-visible \
          frag-lend-refused frag-lend-pages-usable; do
     grep -q "^${c} " "${RESULT_FILE}" || report_fail "${c}"
