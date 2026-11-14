@@ -59,6 +59,8 @@ check reclaim-baseline $?
 
 echo 1 > "${P}"
 ./protmem-cycle "${SIZE}"
+# ends a pending pr_cont() line ("mem_reclaim: ..." has no newline)
+echo "tee-protmem-reclaim: after the forced reclaim" > /dev/kmsg
 F2="$(cma_free)"
 info_msg "CmaFree after the failed reclaim ${F2} kB ($((F1 - F2)) kB kept)"
 NEW="$(dmesg | tail -n "+$((DMESG0 + 1))")"
