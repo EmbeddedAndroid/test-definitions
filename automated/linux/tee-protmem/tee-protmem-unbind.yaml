@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: tee-protmem-unbind
+    description: "Unbinding the optee driver with a protected-memory pool
+                  kept after a failed reclaim (forced with a DIAG kernel
+                  parameter) returns: the pool is reclaimed at unbind
+                  (retry) or stays leaked (leak), then a rebind works."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    devices:
+        - eliza-evk-emmc
+
+params:
+    POOL_KIB: "131072"
+    MODE: "retry"
+
+run:
+    steps:
+        - cd ./automated/linux/tee-protmem/
+        - ./tee-protmem-unbind.sh -p "${POOL_KIB}" -m "${MODE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
