@@ -23,6 +23,10 @@
 #   clear-decode            the same decode in the clear (XOR-stored clip,
 #                           system heap, CPU digests), after every scan
 #   secure-decode-matches   the TA's frame digests equal the clear ones
+#   secure-decode-repeat    REPEAT secure decodes back to back without the
+#                           hold, each within 60 s and equal to the clear
+#                           digests (on Eliza a stale non-secure line of the
+#                           pool cost a keyframe in about one run in ten)
 #   nonsecure-session-refused   the secure pipeline without the secure
 #                           session control fails within 60 s (protected
 #                           buffers are refused to a normal session)
@@ -50,6 +54,7 @@ OUTPUT="$(pwd)/output"
 RESULT_FILE="${OUTPUT}/result.txt"
 export RESULT_FILE
 HOLD_US="${HOLD_US:-4000000}"
+REPEAT="${REPEAT:-40}"
 D=./data
 TA_DIR="/lib/optee_armtz"
 PROT="protected,secure-video"
@@ -163,6 +168,30 @@ bounded() {
     done
     wait "${bpid}"
 }
+
+# Unbounded, a decode that hangs would take the job (and its restore) down.
+bad=0
+i=1
+while [ "${i}" -le "${REPEAT}" ]; do
+    rm -f "${OUTPUT}/repeat.sha256"
+    # shellcheck disable=SC2086
+    bounded 60 "${OUTPUT}/repeat.log" "${LAUNCH}" -e secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+        "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
+        extra-controls="c,secure_session=1" ! \
+        secviddigestsink location="${OUTPUT}/repeat.sha256"
+    rc=$?
+    if [ "${rc}" -ne 0 ] || ! cmp -s "${OUTPUT}/repeat.sha256" "${OUTPUT}/clear.sha256"; then
+        info_msg "secure decode ${i}: rc ${rc}, $(wc -l < "${OUTPUT}/repeat.sha256" 2> /dev/null) digests, differs from the clear run"
+        cp "${OUTPUT}/repeat.log" "${OUTPUT}/repeat-${i}.log"
+        cp "${OUTPUT}/repeat.sha256" "${OUTPUT}/repeat-${i}.sha256" 2> /dev/null
+        bad=$((bad + 1))
+    fi
+    i=$((i + 1))
+done
+info_msg "secure decode repeated ${REPEAT} times: ${bad} differ from the clear run"
+[ "${REPEAT}" -ge 1 ] && [ "$(wc -l < "${OUTPUT}/clear.sha256")" -eq "$(wc -l < "${D}/clip.idx")" ] &&
+    [ "${bad}" -eq 0 ]
+check_return "secure-decode-repeat"
 
 # shellcheck disable=SC2086
 bounded 60 "${OUTPUT}/nonsecure.log" "${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \

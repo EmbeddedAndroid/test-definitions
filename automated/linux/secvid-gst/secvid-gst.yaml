@@ -7,7 +7,8 @@ metadata:
                   into protected frames (v4l2 capture-dma-heap), the TA
                   digests the frames; a /proc/kcore scan during playback
                   finds no plaintext; a clear run gives the reference
-                  digests and the scan control; the encoder the same way."
+                  digests and the scan control; the secure decode repeated
+                  REPEAT times; the encoder the same way."
     maintainer:
         - tyler.baker@oss.qualcomm.com
     os:
@@ -19,9 +20,10 @@ metadata:
 
 params:
     HOLD_US: "4000000"
+    REPEAT: "40"
 
 run:
     steps:
         - cd ./automated/linux/secvid-gst/
-        - HOLD_US="${HOLD_US}" ./secvid-gst.sh
+        - HOLD_US="${HOLD_US}" REPEAT="${REPEAT}" ./secvid-gst.sh
         - ../../utils/send-to-lava.sh ./output/result.txt
