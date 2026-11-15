@@ -1,0 +1,28 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: secvid-perf
+    description: "Secure video performance: secure (TA decrypt into the TEE
+                  protected heap, Iris secure session, protected frames) vs
+                  clear H.264 decode and encode at 1080p and 4K, no hold,
+                  fakesink sync=false: sustained fps, per-frame latency,
+                  CPU load, protected pool lends, lend/reclaim time and the
+                  source's per-unit cost. Needs the secvid-gst trees."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - performance
+    devices:
+        - eliza-evk-emmc
+
+params:
+    SKIP: "60"
+    LOOPS: "3"
+    POOL_KIB: "131072"
+
+run:
+    steps:
+        - cd ./automated/linux/secvid-perf/
+        - SKIP="${SKIP}" LOOPS="${LOOPS}" POOL_KIB="${POOL_KIB}" ./secvid-perf.sh
+        - ../../utils/send-to-lava.sh ./output/result.txt
