@@ -1,0 +1,56 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: cpufreq-behaviour
+    description: "Check that cpufreq follows the load and that each OPP
+      runs at its frequency, on every policy with an online CPU. Governor
+      phase: under schedutil (or GOVERNOR), read stats/time_in_state over
+      an idle window and a light-load window (one CPU per policy busy
+      10 to 20 ms, then 180 ms asleep); a policy fails when it spends
+      HIGH_MAX_PCT percent or more of a window at or above HIGH_BAND_PCT
+      percent of its effective maximum frequency. OPP phase:
+      pin every available frequency with the userspace governor (or
+      min = max), read it back while a fixed busy loop runs on the policy's
+      first CPU, and time the loop; throughput per MHz must stay within
+      TOLERANCE percent of the policy's median, so a clock that does not
+      follow the request fails. A per-OPP table is printed. NEGATIVE=true
+      runs the governor phase under performance and requests the highest
+      frequency for every OPP, so the residency and OPP cases must fail."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+        - performance
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Governor for the residency windows; the policy's own governor is
+    # kept when this one is not available.
+    GOVERNOR: "schedutil"
+    # Length of the idle and light-load windows in seconds.
+    IDLE_SECONDS: "120"
+    LOAD_SECONDS: "120"
+    # Top band: OPPs at or above this percentage of the effective maximum
+    # (scaling_max_freq when a frequency QoS holds it lower).
+    HIGH_BAND_PCT: "90"
+    # A window fails at this percentage of its time in the top band.
+    HIGH_MAX_PCT: "50"
+    # Allowed deviation of an OPP's throughput per MHz from the median.
+    TOLERANCE: "15"
+    # Seconds between a frequency request and the timed run.
+    SETTLE_SECONDS: "1"
+    # Negative control (true/false).
+    NEGATIVE: "false"
+
+run:
+    steps:
+        - cd ./automated/linux/cpufreq-behaviour/
+        - ./cpufreq-behaviour.sh -g "${GOVERNOR}" -i "${IDLE_SECONDS}" -l "${LOAD_SECONDS}" -b "${HIGH_BAND_PCT}" -m "${HIGH_MAX_PCT}" -t "${TOLERANCE}" -w "${SETTLE_SECONDS}" -n "${NEGATIVE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
