@@ -1,0 +1,43 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: icc-votes
+    description: "Interconnect bandwidth vote diagnostic. Parse debugfs
+      interconnect_summary and report nodes at INT_MAX/UINT_MAX or at least
+      OUTSIZED_KBPS, split into explicit consumer requests and boot floors
+      that icc_sync_state() has not cleared. Compare the devicetree
+      interconnect providers with the registered ones and their
+      state_synced, and for each unsynced provider list the consumers its
+      device links still wait for, with the deferred-probe reason, missing
+      driver, probe failures and the consumer's own blocked suppliers. A
+      blocked sync is only reported on that provider + pending consumer
+      chain; a fully synced board reports clean. FORCE_SYNC=true then
+      writes state_synced on the unsynced providers and repeats the vote
+      dump and an idle power reading (powercap energy or the online USB or
+      mains supply) for a before/after comparison."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Flag aggregate votes and requests at or above this many kBps.
+    OUTSIZED_KBPS: "1000000000"
+    # Force state_synced on unsynced providers and compare (true/false).
+    FORCE_SYNC: "false"
+    # Idle power window before and after the forced sync, in seconds.
+    POWER_SECONDS: "60"
+
+run:
+    steps:
+        - cd ./automated/linux/icc-votes/
+        - ./icc-votes.sh -o "${OUTSIZED_KBPS}" -f "${FORCE_SYNC}" -p "${POWER_SECONDS}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
