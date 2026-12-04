@@ -7,7 +7,9 @@ metadata:
       frame count and quality. With the platform device and driver given,
       decodes after runtime suspend and after a driver rebind, and the
       negative case: without its firmware file the driver must not probe,
-      or must not decode if it loads the firmware on the first open.
+      or must not decode if it loads the firmware on the first open. With
+      PAS true, a damaged firmware image must be refused the same way,
+      with the PAS error in the kernel log.
       Without a codec video node or FFmpeg the test is skipped."
     maintainer:
         - tyler.baker@oss.qualcomm.com
@@ -21,6 +23,7 @@ metadata:
         - functional
     devices:
         - qrb2210-arduino-imola
+        - qcs615-ride
 
 params:
     # Codec platform device and its driver, e.g. 5a00000.video-codec and
@@ -34,6 +37,10 @@ params:
     STREAMS: "/usr/share/video-codec"
     # Firmware file hidden for the negative case; empty skips it.
     FIRMWARE: ""
+    # true when a secure PAS service starts the firmware: a copy with
+    # everything past its first 64 KiB zeroed must then be refused, with
+    # the error of the OP-TEE PAS backend in the kernel log.
+    PAS: "false"
     MIN_PSNR: "30"
     # Encoded frame size; a size the codec does not pad (see the script).
     ENCODE_SIZE: "1280x736"
@@ -41,5 +48,5 @@ params:
 run:
     steps:
         - cd ./automated/linux/video-codec/
-        - ./video-codec.sh -d "${DEVICE}" -r "${DRIVER}" -D "${DECODERS}" -E "${ENCODERS}" -s "${STREAMS}" -f "${FIRMWARE}" -p "${MIN_PSNR}" -S "${ENCODE_SIZE}"
+        - ./video-codec.sh -d "${DEVICE}" -r "${DRIVER}" -D "${DECODERS}" -E "${ENCODERS}" -s "${STREAMS}" -f "${FIRMWARE}" -P "${PAS}" -p "${MIN_PSNR}" -S "${ENCODE_SIZE}"
         - ../../utils/send-to-lava.sh ./output/result.txt

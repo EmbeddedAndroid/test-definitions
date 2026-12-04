@@ -14,7 +14,13 @@
 # negative case: with the firmware file hidden the driver must either fail to
 # probe and register no video node (firmware loaded at probe) or fail the
 # decode (firmware loaded at the first open); with it restored the next bind
-# must decode again. Every FFmpeg run is bounded by FFMPEG_TIMEOUT seconds.
+# must decode again. With PAS=true the firmware is started by a secure
+# peripheral authentication service, which must refuse a damaged image: a
+# copy with everything past its first 64 KiB (ELF and program headers, hash
+# segment) zeroed must not decode, the kernel log must show the PAS error
+# (OP-TEE PAS backend) and stay clean otherwise, and the real image must
+# decode again afterwards. Every FFmpeg run is bounded by
+# FFMPEG_TIMEOUT seconds.
 # Without a codec video node the test is skipped.
 
 # shellcheck disable=SC1091
@@ -29,6 +35,7 @@ DECODERS="h264 hevc vp9"
 ENCODERS="h264"
 STREAMS="/usr/share/video-codec"
 FIRMWARE=""
+PAS="false"
 MIN_PSNR=30
 ENCODE_SIZE="1280x736"
 FFMPEG="ffmpeg"
@@ -38,12 +45,12 @@ FFMPEG_TIMEOUT=60
 usage() {
     echo "Usage: $0 [-d <platform device>] [-r <platform driver>]" \
         "[-D <decoders>] [-E <encoders>] [-s <streams dir>]" \
-        "[-f <firmware file>] [-p <min psnr>] [-S <encode WxH>]" \
-        "[-b <ffmpeg>]" 1>&2
+        "[-f <firmware file>] [-P <true|false>] [-p <min psnr>]" \
+        "[-S <encode WxH>] [-b <ffmpeg>]" 1>&2
     exit 1
 }
 
-while getopts "d:r:D:E:s:f:p:S:b:h" o; do
+while getopts "d:r:D:E:s:f:P:p:S:b:h" o; do
     case "$o" in
         d) DEVICE="${OPTARG}" ;;
         r) DRIVER="${OPTARG}" ;;
@@ -51,6 +58,7 @@ while getopts "d:r:D:E:s:f:p:S:b:h" o; do
         E) ENCODERS="${OPTARG}" ;;
         s) STREAMS="${OPTARG}" ;;
         f) FIRMWARE="${OPTARG}" ;;
+        P) PAS="${OPTARG}" ;;
         p) MIN_PSNR="${OPTARG}" ;;
         S) ENCODE_SIZE="${OPTARG}" ;;
         b) FFMPEG="${OPTARG}" ;;
@@ -242,37 +250,85 @@ if [ ! -f "${FIRMWARE}" ]; then
     report_skip "firmware-missing"
     exit 0
 fi
+# no_codec <test case>: bind the driver without a usable firmware image. A
+# driver that loads its firmware at probe (venus) must not probe; one that
+# loads it when a node is first opened (iris) probes, but must not decode.
+# Leaves the kernel log of the bind in ${OUTPUT}/<test case>.dmesg.
+no_codec() {
+    lines=$(dmesg | wc -l)
+    bind
+    sleep 5
+    nodes="$(video_nodes)"
+    nodec=""
+    if [ -n "${nodes}" ] && s="$(stream_for "${first}")" &&
+        ! bounded "${OUTPUT}/$1.log" "${FFMPEG}" -hide_banner \
+            -c:v "${first}_v4l2m2m" -i "${s}" -frames:v 1 -f null -; then
+        nodec=yes
+    fi
+    dmesg | tail -n +"$((lines + 1))" > "${OUTPUT}/$1.dmesg"
+    grep -i "${DEVICE}" "${OUTPUT}/$1.dmesg" | tail -n 5
+    if [ -z "${nodes}" ] && [ ! -e "/sys/bus/platform/drivers/${DRIVER}/${DEVICE}" ]; then
+        report_pass "$1"
+    elif [ -n "${nodec}" ]; then
+        info_msg "$1: the driver probed, but no ${first} decode ran"
+        report_pass "$1"
+    else
+        info_msg "$1: the driver probed and decoded: ${nodes}"
+        report_fail "$1"
+    fi
+}
+
+# restore <test case>: rebind with the real firmware and decode again.
+restore() {
+    unbind
+    bind
+    if wait_nodes; then
+        report_pass "$1"
+    else
+        report_fail "$1"
+    fi
+}
+
+# A run cut short leaves the firmware renamed: put it back, also on entry.
+restore_fw() {
+    for s in hidden good; do
+        if [ -e "${FIRMWARE}.${s}" ]; then
+            mv "${FIRMWARE}.${s}" "${FIRMWARE}"
+        fi
+    done
+}
+restore_fw
+trap restore_fw EXIT
+trap 'exit 1' INT TERM
+
 unbind
 mv "${FIRMWARE}" "${FIRMWARE}.hidden"
-lines=$(dmesg | wc -l)
-bind
-sleep 5
-nodes="$(video_nodes)"
-# A driver that loads its firmware at probe (venus) must not probe; one that
-# loads it when a node is first opened (iris) probes, but must not decode.
-nodec=""
-if [ -n "${nodes}" ] && s="$(stream_for "${first}")" &&
-    ! bounded "${OUTPUT}/firmware-missing.log" "${FFMPEG}" -hide_banner \
-        -c:v "${first}_v4l2m2m" -i "${s}" -frames:v 1 -f null -; then
-    nodec=yes
-fi
-dmesg | tail -n +"$((lines + 1))" | grep -i "${DEVICE}" | tail -n 5
-if [ -z "${nodes}" ] && [ ! -e "/sys/bus/platform/drivers/${DRIVER}/${DEVICE}" ]; then
-    report_pass "firmware-missing"
-elif [ -n "${nodec}" ]; then
-    info_msg "the driver probed without its firmware, but no ${first} decode ran"
-    report_pass "firmware-missing"
-else
-    info_msg "the driver probed and decoded without its firmware: ${nodes}"
-    report_fail "firmware-missing"
-fi
+no_codec "firmware-missing"
 mv "${FIRMWARE}.hidden" "${FIRMWARE}"
-unbind
-bind
-if wait_nodes; then
-    report_pass "firmware-restored"
-else
-    report_fail "firmware-restored"
-fi
+restore "firmware-restored"
 decode "${first}" "decode-${first}-after-recovery"
+
+if [ "${PAS}" != true ]; then
+    exit 0
+fi
+unbind
+size=$(wc -c < "${FIRMWARE}")
+mv "${FIRMWARE}" "${FIRMWARE}.good"
+dd if="${FIRMWARE}.good" of="${FIRMWARE}" bs=65536 count=1 2> /dev/null
+truncate -s "${size}" "${FIRMWARE}"
+no_codec "firmware-refused"
+if grep -Eq "WARNING:|BUG:|Oops|Internal error|Unable to handle|Call trace:|Kernel panic|external abort" \
+    "${OUTPUT}/firmware-refused.dmesg"; then
+    report_fail "firmware-refused-kernel-clean"
+else
+    report_pass "firmware-refused-kernel-clean"
+fi
+if grep -Eq "PAS .* failed, pas_id" "${OUTPUT}/firmware-refused.dmesg"; then
+    report_pass "firmware-refused-by-pas"
+else
+    report_fail "firmware-refused-by-pas"
+fi
+mv "${FIRMWARE}.good" "${FIRMWARE}"
+restore "firmware-refused-restored"
+decode "${first}" "decode-${first}-after-refusal"
 exit 0
