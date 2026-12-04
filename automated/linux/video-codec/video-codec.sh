@@ -21,7 +21,8 @@
 # (OP-TEE PAS backend) and stay clean otherwise, and the real image must
 # decode again afterwards. Every FFmpeg run is bounded by
 # FFMPEG_TIMEOUT seconds.
-# Without a codec video node the test is skipped.
+# Without a codec video node the test is skipped, unless the platform
+# device given exists: then the missing node fails.
 
 # shellcheck disable=SC1091
 . ../../lib/sh-test-lib
@@ -201,7 +202,11 @@ if ! command -v "${FFMPEG}" > /dev/null; then
 fi
 if ! wait_nodes; then
     info_msg "no video codec node${DEVICE:+ for ${DEVICE}}"
-    report_skip "video-codec-nodes"
+    if [ -n "${DEVICE}" ] && [ -e "/sys/bus/platform/devices/${DEVICE}" ]; then
+        report_fail "video-codec-nodes"
+    else
+        report_skip "video-codec-nodes"
+    fi
     exit 0
 fi
 video_nodes

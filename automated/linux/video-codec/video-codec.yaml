@@ -10,7 +10,8 @@ metadata:
       or must not decode if it loads the firmware on the first open. With
       PAS true, a damaged firmware image must be refused the same way,
       with the PAS error in the kernel log.
-      Without a codec video node or FFmpeg the test is skipped."
+      Without a codec video node or FFmpeg the test is skipped, unless
+      the platform device given exists: then a missing node fails."
     maintainer:
         - tyler.baker@oss.qualcomm.com
     os:
