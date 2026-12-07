@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: cpu-topology
+    description: "CPU topology after pm-qa cputopology_01 and _02: every
+      present CPU has its package, core and sibling attributes; each CPU is
+      in its own core, cluster and package lists and their members agree
+      on the id; the device tree has one enabled CPU node per present CPU;
+      /proc/cpuinfo lists every online CPU; capacities are within 1..1024
+      with the largest at 1024 and differ where the device tree
+      capacity-dmips-mhz differ. Prints the discovered topology."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+run:
+    steps:
+        - cd ./automated/linux/cpu-topology/
+        - ./cpu-topology.sh
+        - ../../utils/send-to-lava.sh ./output/result.txt
