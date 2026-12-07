@@ -1,0 +1,55 @@
+metadata:
+  name: pm-basic
+  description: "Basic power management checks to run on every Arm64 SoC,
+    after the Linaro pm-qa suite. Every test discovers what the SoC has at
+    run time (cpufreq policies and their frequencies, cpuidle states per
+    CPU, hotpluggable CPUs, thermal zones and trip points, system sleep
+    states), prints it, and skips what the SoC does not have; a feature the
+    device tree describes but the kernel does not provide fails. Each test
+    has a negative control parameter that breaks the feature at run time
+    (the userspace and performance cases with every policy capped at its
+    lowest frequency, the idle entry cases with the deep states disabled,
+    the hotplug cases with SCHED_DEADLINE bandwidth that forbids taking a
+    CPU offline, the zone mode case with a zone disabled), so a job can show
+    that the tests fail when the feature is broken. suspend-idle runs last:
+    a suspend that never resumes ends the job."
+  os: openembedded
+  devices:
+    - glymur-crd
+    - hamoa-iot-evk
+    - qcs6490-rb3gen2
+    - lemans-evk
+  maintainer:
+    - tyler.baker@oss.qualcomm.com
+  format: Linaro Test Plan v2
+
+tests:
+  automated:
+    - path: automated/linux/cpu-topology/cpu-topology.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 60
+    - path: automated/linux/cpufreq-governors/cpufreq-governors.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 600
+    - path: automated/linux/cpufreq-policy/cpufreq-policy.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 600
+    - path: automated/linux/cpuidle-states/cpuidle-states.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 300
+    - path: automated/linux/cpuhotplug-state/cpuhotplug-state.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 300
+    - path: automated/linux/cpu-hotplug/cpu-hotplug.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 900
+      parameters:
+        RACE_SECONDS: "0"
+    - path: automated/linux/thermal-zones/thermal-zones.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 300
+    - path: automated/linux/suspend-idle/suspend-idle.yaml
+      repository: https://github.com/Linaro/test-definitions.git
+      timeout: 900
+      parameters:
+        CYCLES: "1"
