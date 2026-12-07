@@ -1,0 +1,38 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: cpufreq-governors
+    description: "cpufreq governors after pm-qa cpufreq_01 to _09. Discovers
+      the policies, governors and available frequencies and fails when the
+      device tree describes CPU frequency control but no policy exists.
+      Per policy with an online CPU: the sysfs attributes are present and
+      ordered; every available governor can be selected (ondemand and
+      conservative with their tunables); userspace holds a requested
+      frequency and powersave the lowest one under load; performance holds
+      the highest one, and that is the highest available frequency unless
+      a cooling device throttles the policy. Platforms without cpufreq skip."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Seconds each governor is sampled for (twice a second).
+    LOAD_SECONDS: "10"
+    # Negative control (true/false): cap every policy at its lowest
+    # frequency first, so the userspace and performance cases must fail.
+    NEGATIVE: "false"
+
+run:
+    steps:
+        - cd ./automated/linux/cpufreq-governors/
+        - ./cpufreq-governors.sh -l "${LOAD_SECONDS}" -n "${NEGATIVE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
