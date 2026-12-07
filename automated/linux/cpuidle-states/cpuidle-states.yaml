@@ -1,0 +1,41 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: cpuidle-states
+    description: "cpuidle after pm-qa cpuidle_01 to _03. Discovers the
+      driver and each CPU's idle states and fails when the device tree
+      describes idle states but no CPU has a state beyond the first. The
+      states are ordered by latency and residency; every online CPU enters
+      every enabled state while idle; a state disabled through sysfs is not
+      entered; after a storm of short sleeps on every CPU and after each
+      hotpluggable CPU goes offline and back, every CPU enters its deepest
+      enabled state again. Platforms without cpuidle skip."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Idle window for the entry and disable cases, in seconds.
+    IDLE_SECONDS: "10"
+    # Length of the short-sleep storm, in seconds.
+    KILLER_SECONDS: "20"
+    # States exempt from the entry cases: "<name>=<reason>;...".
+    SKIP_STATES: ""
+    # Negative control (true/false): disable every state but the first
+    # before the idle window, so the entry cases must fail.
+    NEGATIVE: "false"
+
+run:
+    steps:
+        - cd ./automated/linux/cpuidle-states/
+        - ./cpuidle-states.sh -i "${IDLE_SECONDS}" -k "${KILLER_SECONDS}" -x "${SKIP_STATES}" -n "${NEGATIVE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
