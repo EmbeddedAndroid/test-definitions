@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: cpuhotplug-state
+    description: "CPU hotplug as the rest of the system sees it, after
+      pm-qa cpuhotplug_02 to _07: every hotpluggable CPU but the first
+      online one goes offline and back once; the online control and masks
+      follow, /proc/cpuinfo drops and lists the CPU again, a task pinned to
+      it keeps running elsewhere, new affinity to it is refused, no
+      interrupt keeps it in its effective affinity and cpu uevents report
+      both changes. Without a hotpluggable CPU every case skips."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Seconds a single online or offline write may take.
+    TIMEOUT: "20"
+    # Negative control (true/false): admit SCHED_DEADLINE tasks until
+    # admission control refuses one first, so no CPU can go offline.
+    NEGATIVE: "false"
+
+run:
+    steps:
+        - cd ./automated/linux/cpuhotplug-state/
+        - ./cpuhotplug-state.sh -t "${TIMEOUT}" -n "${NEGATIVE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
