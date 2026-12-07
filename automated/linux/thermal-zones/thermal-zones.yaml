@@ -1,0 +1,39 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: thermal-zones
+    description: "Thermal zones after pm-qa thermal_00 to _03 and _05.
+      Discovers zones, trip points and cooling devices and fails when a
+      device tree zone is not registered. Temperatures and trips are in a
+      sane range, the critical trip is a zone's highest and is not reached,
+      zones with trips are enabled, cooling states and bindings are valid,
+      the hottest CPU zone warms under load, and where emul_temp is
+      writable an emulated passive trip raises a cpufreq cooling state.
+      Platforms without thermal zones skip."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - debian
+        - ubuntu
+        - fedora
+        - openembedded
+        - buildroot
+    scope:
+        - functional
+    devices:
+        - glymur-crd
+        - qcs6490-rb3gen2
+
+params:
+    # Seconds of load on every online CPU; 0 skips the load case.
+    LOAD_SECONDS: "60"
+    # Rise of the hottest CPU zone the load must cause, in millicelsius.
+    RISE_MC: "1000"
+    # Negative control (true/false): disable one zone with trips first, so
+    # thermal-zones-enabled must fail.
+    NEGATIVE: "false"
+
+run:
+    steps:
+        - cd ./automated/linux/thermal-zones/
+        - ./thermal-zones.sh -l "${LOAD_SECONDS}" -r "${RISE_MC}" -n "${NEGATIVE}"
+        - ../../utils/send-to-lava.sh ./output/result.txt
