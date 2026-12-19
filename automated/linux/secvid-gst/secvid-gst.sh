@@ -172,6 +172,14 @@ bounded() {
     wait "${bpid}"
 }
 
+# A refusal counts only when the decoder element raised it: a pipeline
+# that never got built (unknown element or property) also exits non-zero.
+refused_by_decoder() {
+    rc="$1"; log="$2"
+    [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] &&
+        grep -qE "ERROR: from element /GstPipeline:pipeline[0-9]*/${DEC}:${DEC}[0-9]*:" "${log}"
+}
+
 # Unbounded, a decode that hangs would take the job (and its restore) down.
 bad=0
 i=1
@@ -203,7 +211,7 @@ bounded 60 "${OUTPUT}/nonsecure.log" "${LAUNCH}" secvidsrc ${BS} location="${D}/
 rc=$?
 cat "${OUTPUT}/nonsecure.log"
 info_msg "non-secure session with protected buffers: rc ${rc}"
-[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
+refused_by_decoder "${rc}" "${OUTPUT}/nonsecure.log"
 check_return "nonsecure-session-refused"
 
 # A secure session fed ordinary memory: the IOMMU maps only protected
@@ -216,7 +224,7 @@ bounded 60 "${OUTPUT}/secure-unprotected.log" "${LAUNCH}" secvidsrc ${BS} mode=c
 rc=$?
 cat "${OUTPUT}/secure-unprotected.log"
 info_msg "secure session with ordinary memory: rc ${rc}"
-[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
+refused_by_decoder "${rc}" "${OUTPUT}/secure-unprotected.log"
 check_return "secure-session-unprotected-refused"
 
 # shellcheck disable=SC2086
