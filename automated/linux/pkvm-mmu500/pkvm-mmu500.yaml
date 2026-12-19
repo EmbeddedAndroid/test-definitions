@@ -1,0 +1,35 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: pkvm-mmu500
+    description: "DMA isolation of the pKVM MMU-500 driver on an Eliza EVK.
+                  MODE=kvm is the control boot of the same kernel. MODE=pkvm
+                  checks that pKVM took the apps and Adreno MMU-500s, what the
+                  host can and cannot reach of them through /dev/mem, GPU
+                  render and eMMC DMA, GPU runtime-suspend rounds and driver
+                  rebinds, two GPU clients on private page tables, and that
+                  firmware refuses SCM IO into both SMMUs. SEC is the number
+                  of streams the secure world owns on the apps SMMU (OP-TEE
+                  device permissions), 0 without them."
+    maintainer:
+        - tyler.baker@oss.qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    devices:
+        - eliza-evk-emmc
+
+params:
+    MODE: "pkvm"
+    SEC: "0"
+    COLLAPSE: "10"
+    REBIND: "3"
+    BIN: "/root"
+    BOOT_DMESG: ""
+    WARN_ALLOW: "^$"
+
+run:
+    steps:
+        - cd ./automated/linux/pkvm-mmu500/
+        - MODE="${MODE}" SEC="${SEC}" COLLAPSE="${COLLAPSE}" REBIND="${REBIND}" BIN="${BIN}" BOOT_DMESG="${BOOT_DMESG}" WARN_ALLOW="${WARN_ALLOW}" ./pkvm-mmu500.sh
+        - ../../utils/send-to-lava.sh ./output/result.txt
