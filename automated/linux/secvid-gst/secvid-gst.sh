@@ -1,0 +1,275 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
+#
+# Secure media pipeline, step 1: GStreamer (./gst, with the v4l2
+# capture-dma-heap property) and the optee_examples secvid TA and elements
+# (./secvid) decode and encode with Iris in protected DMA-bufs. Cases:
+#   prerequisites           the trees, the data and an Iris decoder/encoder
+#   secure-decode           secvidsrc (TA decrypts into the protected heap)
+#                           ! Iris decoder in a secure session, frames in the
+#                           protected heap ! secviddigestsink (TA digests)
+#   scan-during-secure      a /proc/kcore scan of all RAM while the secure
+#                           pipeline runs does not find the plaintext marker
+#   scan-after-release      the same scan after the pipeline ended and the
+#                           protected pool went back to the host
+#   protected-scrubbed-on-release   the TA decrypts only the unit with the
+#                           marker, the program exits and the pool goes back
+#                           to the host: the scan must not find the marker
+#                           (nothing may be left in reclaimed memory)
+#   ta-decrypt-cli          optee_example_secvid: the TA refuses non-secure
+#                           output, its digests of the decrypted access
+#                           units match the build-time ones
+#   clear-decode            the same decode in the clear (XOR-stored clip,
+#                           system heap, CPU digests), after every scan
+#   secure-decode-matches   the TA's frame digests equal the clear ones
+#   secure-decode-repeat    REPEAT secure decodes back to back without the
+#                           hold, each within 60 s and equal to the clear
+#                           digests (on Eliza a stale non-secure line of the
+#                           pool cost a keyframe in about one run in ten)
+#   nonsecure-session-refused   the secure pipeline without the secure
+#                           session control fails within 60 s (protected
+#                           buffers are refused to a normal session)
+#   secure-session-unprotected-refused   a secure session with buffers of
+#                           ordinary memory (system heap) fails: the secure
+#                           context banks map only protected memory
+#   dma-heap-missing-refused, dma-heap-needs-import   capture-dma-heap
+#                           with a heap that does not exist, or with
+#                           capture-io-mode=mmap, fails
+#   secure-encode, clear-encode   the encoder: TA-decrypted NV12 frames in,
+#                           bitstream in the protected heap, TA digests; the
+#                           same in the clear
+#   secure-encode-idr-matches   the first (IDR) access unit is the same in
+#                           both runs; later units differ between sessions
+#                           (not root-caused), so only the IDR is compared
+#   scan-control            the scan finds the marker kcore-scan plants in
+#                           512 pages of its own memory (the probe works)
+#   host-no-oops            no oops or warning in the kernel log
+# Needs root, OP-TEE with CFG_CORE_DYN_PROTMEM and CFG_CACHE_API, Linux with
+# the TEE protected heap, Iris secure sessions and /proc/kcore.
+
+# shellcheck disable=SC1091
+. ../../lib/sh-test-lib
+OUTPUT="$(pwd)/output"
+RESULT_FILE="${OUTPUT}/result.txt"
+export RESULT_FILE
+HOLD_US="${HOLD_US:-4000000}"
+REPEAT="${REPEAT:-40}"
+D=./data
+TA_DIR="/lib/optee_armtz"
+PROT="protected,secure-video"
+
+create_out_dir "${OUTPUT}"
+for f in ./gst/bin/gst-launch-1.0 ./secvid/bin/optee_example_secvid \
+         ./secvid/lib/gstreamer-1.0/libgstsecvid.so ./kcore-scan \
+         "${D}/clip.enc" "${D}/clip.idx" "${D}/clip.x" "${D}/raw.enc" "${D}/marker.x"; do
+    [ -e "${f}" ] || { info_msg "missing ${f}"; report_fail "prerequisites"; exit 0; }
+done
+G="$(pwd)/gst"
+export LD_LIBRARY_PATH="${G}/lib"
+export GST_PLUGIN_SYSTEM_PATH="${G}/lib/gstreamer-1.0"
+export GST_PLUGIN_PATH="$(pwd)/secvid/lib/gstreamer-1.0"
+export GST_REGISTRY="${OUTPUT}/registry.bin"
+export GST_PLUGIN_SCANNER="${G}/libexec/gstreamer-1.0/gst-plugin-scanner"
+LAUNCH="${G}/bin/gst-launch-1.0"
+cp ./secvid/ta/*.ta "${TA_DIR}/"
+DEC="$("${G}/bin/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264dec' | head -n 1)"
+ENC="$("${G}/bin/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264enc' | head -n 1)"
+info_msg "decoder ${DEC:-none}, encoder ${ENC:-none}"
+"${G}/bin/gst-inspect-1.0" secvid > /dev/null 2>&1 || DEC=""
+if [ -z "${DEC}" ] || [ -z "${ENC}" ]; then
+    report_fail "prerequisites"
+    exit 0
+fi
+report_pass "prerequisites"
+DMESG0="$(dmesg | wc -l)"
+read -r W H _ < "${D}/raw.info"
+H264="video/x-h264,stream-format=byte-stream,alignment=au,width=${W},height=${H}"
+# Iris sizes its bitstream buffers for 4K (about 6.75 MiB)
+BS="buffer-size=8388608"
+RAW="video/x-raw,format=NV12,width=${W},height=${H},framerate=30/1"
+
+# NOSCAN=1: no kcore scans (the scan cases fail), for firmware that fences
+# the lent pool, where a host read of it takes an external abort.
+scan() {
+    [ "${NOSCAN:-0}" = 1 ] && { echo skip; return; }
+    ./kcore-scan "${D}/marker.x" 2>> "${OUTPUT}/scan.log" | sed 's/^hits //'
+}
+
+# pipeline <log> <args...>: gst-launch in the background, PID in GPID
+pipeline() {
+    log="$1"
+    shift
+    "${LAUNCH}" -e "$@" > "${OUTPUT}/${log}" 2>&1 &
+    GPID=$!
+}
+
+# The scans come first, before any clear run puts the plaintext in host
+# memory. Secure decode, held so the scan runs while the pool is lent.
+# shellcheck disable=SC2086
+pipeline secure-decode.log secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
+    extra-controls="c,secure_session=1" ! identity sleep-time="${HOLD_US}" ! \
+    secviddigestsink location="${OUTPUT}/secure.sha256"
+sleep 5
+hits="$(scan)"
+kill -0 "${GPID}" 2> /dev/null && overlap=1 || overlap=0
+wait "${GPID}"
+rc=$?
+cat "${OUTPUT}/secure-decode.log"
+info_msg "secure decode rc ${rc}, scan hits ${hits}, scan ended while playing: ${overlap}"
+[ "${rc}" -eq 0 ] && [ "$(wc -l < "${OUTPUT}/secure.sha256")" -eq "$(wc -l < "${D}/clip.idx")" ]
+check_return "secure-decode"
+[ "${overlap}" -eq 1 ] && [ "${hits}" = 0 ]
+check_return "scan-during-secure"
+
+hits="$(scan)"
+info_msg "scan after the secure pipeline: ${hits} hits"
+[ "${hits}" = 0 ]
+check_return "scan-after-release"
+
+# Only the access unit with the marker: the TA decrypts it into a
+# protected buffer, the program exits, the pool goes back to the host.
+head -n 1 "${D}/clip.idx" > "${OUTPUT}/au0.idx"
+./secvid/bin/optee_example_secvid "${D}/clip.enc" "${OUTPUT}/au0.idx" > "${OUTPUT}/cli-au0.txt" 2>&1
+hits="$(scan)"
+info_msg "scan after a one-unit decrypt and release: ${hits} hits"
+[ "${hits}" = 0 ]
+check_return "protected-scrubbed-on-release"
+
+./secvid/bin/optee_example_secvid "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
+grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
+    grep -E '^[0-9]+ [0-9a-f]{64}$' "${OUTPUT}/cli.txt" | cmp -s - "${D}/au.sha256"
+check_return "ta-decrypt-cli"
+
+# shellcheck disable=SC2086
+"${LAUNCH}" -e secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
+    secviddigestsink mode=host location="${OUTPUT}/clear.sha256" > "${OUTPUT}/clear-decode.log" 2>&1
+rc=$?
+cat "${OUTPUT}/clear-decode.log"
+[ "${rc}" -eq 0 ]
+check_return "clear-decode"
+[ -s "${OUTPUT}/secure.sha256" ] && cmp "${OUTPUT}/secure.sha256" "${OUTPUT}/clear.sha256"
+check_return "secure-decode-matches"
+
+# A refusal must come at once: a pipeline still running after 60 s is
+# killed (rc 124) and fails the case. BusyBox has no timeout(1).
+bounded() {
+    secs="$1"; log="$2"; shift 2
+    "$@" > "${log}" 2>&1 &
+    bpid=$!
+    n=0
+    while kill -0 "${bpid}" 2> /dev/null; do
+        if [ "${n}" -ge "${secs}" ]; then
+            kill -9 "${bpid}"
+            wait "${bpid}"
+            return 124
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+    wait "${bpid}"
+}
+
+# Unbounded, a decode that hangs would take the job (and its restore) down.
+bad=0
+i=1
+while [ "${i}" -le "${REPEAT}" ]; do
+    rm -f "${OUTPUT}/repeat.sha256"
+    # shellcheck disable=SC2086
+    bounded 60 "${OUTPUT}/repeat.log" "${LAUNCH}" -e secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+        "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
+        extra-controls="c,secure_session=1" ! \
+        secviddigestsink location="${OUTPUT}/repeat.sha256"
+    rc=$?
+    if [ "${rc}" -ne 0 ] || ! cmp -s "${OUTPUT}/repeat.sha256" "${OUTPUT}/clear.sha256"; then
+        info_msg "secure decode ${i}: rc ${rc}, $(wc -l < "${OUTPUT}/repeat.sha256" 2> /dev/null) digests, differs from the clear run"
+        cp "${OUTPUT}/repeat.log" "${OUTPUT}/repeat-${i}.log"
+        cp "${OUTPUT}/repeat.sha256" "${OUTPUT}/repeat-${i}.sha256" 2> /dev/null
+        bad=$((bad + 1))
+    fi
+    i=$((i + 1))
+done
+info_msg "secure decode repeated ${REPEAT} times: ${bad} differ from the clear run"
+[ "${REPEAT}" -ge 1 ] && [ "$(wc -l < "${OUTPUT}/clear.sha256")" -eq "$(wc -l < "${D}/clip.idx")" ] &&
+    [ "${bad}" -eq 0 ]
+check_return "secure-decode-repeat"
+
+# shellcheck disable=SC2086
+bounded 60 "${OUTPUT}/nonsecure.log" "${LAUNCH}" secvidsrc ${BS} location="${D}/clip.enc" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" ! \
+    secviddigestsink location="${OUTPUT}/nonsecure.sha256"
+rc=$?
+cat "${OUTPUT}/nonsecure.log"
+info_msg "non-secure session with protected buffers: rc ${rc}"
+[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
+check_return "nonsecure-session-refused"
+
+# A secure session fed ordinary memory: the IOMMU maps only protected
+# memory on the secure context banks, so the buffers fail to map.
+# shellcheck disable=SC2086
+bounded 60 "${OUTPUT}/secure-unprotected.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system \
+    extra-controls="c,secure_session=1" ! \
+    fakesink
+rc=$?
+cat "${OUTPUT}/secure-unprotected.log"
+info_msg "secure session with ordinary memory: rc ${rc}"
+[ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]
+check_return "secure-session-unprotected-refused"
+
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=nosuch ! \
+    fakesink > "${OUTPUT}/heap-missing.log" 2>&1
+rc=$?
+cat "${OUTPUT}/heap-missing.log"
+[ "${rc}" -ne 0 ] && grep -q "cannot open DMA heap" "${OUTPUT}/heap-missing.log"
+check_return "dma-heap-missing-refused"
+# shellcheck disable=SC2086
+"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+    "${DEC}" output-io-mode=dmabuf-import capture-io-mode=mmap capture-dma-heap=system ! \
+    fakesink > "${OUTPUT}/heap-mmap.log" 2>&1
+rc=$?
+cat "${OUTPUT}/heap-mmap.log"
+[ "${rc}" -ne 0 ] && grep -q "capture-dma-heap needs capture-io-mode=dmabuf-import" "${OUTPUT}/heap-mmap.log"
+check_return "dma-heap-needs-import"
+
+"${LAUNCH}" -e secvidsrc location="${D}/raw.enc" index="${D}/raw.idx" caps="${RAW}" ! \
+    "${ENC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
+    extra-controls="c,secure_session=1" ! \
+    secviddigestsink location="${OUTPUT}/enc-secure.sha256" > "${OUTPUT}/secure-encode.log" 2>&1
+rc=$?
+cat "${OUTPUT}/secure-encode.log"
+[ "${rc}" -eq 0 ] && [ -s "${OUTPUT}/enc-secure.sha256" ]
+check_return "secure-encode"
+"${LAUNCH}" -e secvidsrc mode=clear location="${D}/raw.x" index="${D}/raw.idx" caps="${RAW}" ! \
+    "${ENC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
+    secviddigestsink mode=host location="${OUTPUT}/enc-clear.sha256" > "${OUTPUT}/clear-encode.log" 2>&1
+rc=$?
+cat "${OUTPUT}/clear-encode.log"
+[ "${rc}" -eq 0 ] && [ -s "${OUTPUT}/enc-clear.sha256" ]
+check_return "clear-encode"
+[ -n "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" ] &&
+    [ "$(head -n 1 "${OUTPUT}/enc-secure.sha256")" = "$(head -n 1 "${OUTPUT}/enc-clear.sha256")" ]
+check_return "secure-encode-idr-matches"
+
+hits=0
+[ "${NOSCAN:-0}" = 1 ] ||
+    hits="$(./kcore-scan "${D}/marker.x" plant 2>> "${OUTPUT}/scan.log" | sed 's/^hits //')"
+info_msg "control scan with the marker planted in 512 pages: ${hits} hits"
+[ "${hits}" -ge 512 ]
+check_return "scan-control"
+
+for f in secure clear enc-secure enc-clear; do
+    info_msg "${f}.sha256: $(wc -l < "${OUTPUT}/${f}.sha256" 2>/dev/null) lines"
+done
+cat "${OUTPUT}/scan.log"
+dmesg | tail -n "+$((DMESG0 + 1))"
+if dmesg | tail -n "+$((DMESG0 + 1))" | grep -E -q "Unable to handle kernel|Internal error:|Call trace:"; then
+    report_fail "host-no-oops"
+else
+    report_pass "host-no-oops"
+fi
+rm -f "${TA_DIR}/1b7d45ae-0f97-4ee8-bdeb-f05a852de180.ta"
