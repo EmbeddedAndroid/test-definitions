@@ -31,9 +31,14 @@
 #   nonsecure-session-refused   the secure pipeline without the secure
 #                           session control fails within 60 s (protected
 #                           buffers are refused to a normal session)
+#   secure-session-offered  the decoder lists the secure session control;
+#                           GStreamer skips an extra-controls entry the
+#                           device lacks without an error, so the "secure"
+#                           pipeline would decode in the clear
 #   secure-session-unprotected-refused   a secure session with buffers of
 #                           ordinary memory (system heap) fails: the secure
-#                           context banks map only protected memory
+#                           context banks map only protected memory (SKIP
+#                           when no secure session is offered)
 #   dma-heap-missing-refused, dma-heap-needs-import   capture-dma-heap
 #                           with a heap that does not exist, or with
 #                           capture-io-mode=mmap, fails
@@ -87,6 +92,8 @@ else
     SVPLUG=/usr/lib/gstreamer-1.0/libgstsecvid.so
     OWN_TA=""
 fi
+# Debug output must reach the logs the cases read.
+unset GST_DEBUG_FILE
 export GST_REGISTRY="${OUTPUT}/registry.bin"
 for f in "${GB}/gst-launch-1.0" "${SVB}/optee_example_secvid" "${SVPLUG}" "${SVTA}" ./kcore-scan \
          "${D}/clip.enc" "${D}/clip.idx" "${D}/clip.x" "${D}/raw.enc" "${D}/marker.x"; do
@@ -264,15 +271,31 @@ check_return "nonsecure-session-refused"
 # A secure session fed ordinary memory: the IOMMU maps only protected
 # memory on the secure context banks, so the buffers fail to map.
 # shellcheck disable=SC2086
-bounded 60 "${OUTPUT}/secure-unprotected.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 60 "${OUTPUT}/secure-unprotected.log" env GST_DEBUG="v4l2:5" GST_DEBUG_NO_COLOR=1 "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system \
     extra-controls="c,secure_session=1" ! \
     fakesink
 rc=$?
-cat "${OUTPUT}/secure-unprotected.log"
+grep -v -E " (LOG|DEBUG|INFO) +v4l2 " "${OUTPUT}/secure-unprotected.log"
+grep -E "ControlID|Opened device" "${OUTPUT}/secure-unprotected.log" | head -n 40
 info_msg "secure session with ordinary memory: rc ${rc}"
-refused_by_decoder "${rc}" "${OUTPUT}/secure-unprotected.log"
-check_return "secure-session-unprotected-refused"
+# Opening the decoder logs every control it has, by normalised name. The
+# "does not exist" warning for an unknown extra control is no use: it is
+# logged on a non-GObject, which GStreamer's own check drops.
+L="${OUTPUT}/secure-unprotected.log"
+if ! grep -q "Opened device" "${L}" || ! grep -q "ControlID " "${L}"; then
+    info_msg "the decoder never listed its controls: no answer on the secure session"
+    report_fail "secure-session-offered"
+    report_fail "secure-session-unprotected-refused"
+elif ! grep -q "ControlID secure_session (" "${L}"; then
+    info_msg "the decoder offers no secure session: nothing to refuse"
+    report_fail "secure-session-offered"
+    report_skip "secure-session-unprotected-refused"
+else
+    report_pass "secure-session-offered"
+    refused_by_decoder "${rc}" "${L}"
+    check_return "secure-session-unprotected-refused"
+fi
 
 # shellcheck disable=SC2086
 bounded 60 "${OUTPUT}/heap-missing.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
