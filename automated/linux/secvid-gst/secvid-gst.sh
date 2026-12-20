@@ -61,6 +61,12 @@ TA_DIR="/lib/optee_armtz"
 PROT="protected,secure-video"
 
 create_out_dir "${OUTPUT}"
+case "${HOLD_US}" in
+    '' | *[!0-9]*)
+        info_msg "HOLD_US ${HOLD_US} is not a number, using 4000000"
+        HOLD_US=4000000
+        ;;
+esac
 if [ -d ./gst ]; then
     G="$(pwd)/gst"
     GB="${G}/bin"
@@ -117,6 +123,49 @@ scan() {
     ./kcore-scan "${D}/marker.x" 2>> "${OUTPUT}/scan.log" | sed 's/^hits //'
 }
 
+# reap <pid> <secs>: wait for a background command, at most <secs>. One
+# still running then is killed and gives rc 124; one that does not die
+# within 10 s of the kill (stuck in the kernel) is left behind, not waited
+# for. BusyBox has no timeout(1).
+reap() {
+    rpid="$1"
+    rsecs="$2"
+    n=0
+    while kill -0 "${rpid}" 2> /dev/null; do
+        if [ "${n}" -ge "${rsecs}" ]; then
+            kill -9 "${rpid}" 2> /dev/null
+            k=0
+            while kill -0 "${rpid}" 2> /dev/null && [ "${k}" -lt 10 ]; do
+                sleep 1
+                k=$((k + 1))
+            done
+            kill -0 "${rpid}" 2> /dev/null || wait "${rpid}" 2> /dev/null
+            return 124
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+    wait "${rpid}"
+}
+
+# bounded <secs> <log> <command...>: unbounded, a command that hangs would
+# take the job (and its restore) down.
+bounded() {
+    secs="$1"
+    log="$2"
+    shift 2
+    "$@" > "${log}" 2>&1 &
+    reap "$!" "${secs}"
+}
+
+# A refusal counts only when the decoder element raised it: a pipeline
+# that never got built (unknown element or property) also exits non-zero.
+refused_by_decoder() {
+    rc="$1"; log="$2"
+    [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] &&
+        grep -qE "ERROR: from element /GstPipeline:pipeline[0-9]*/${DEC}:${DEC}[0-9]*:" "${log}"
+}
+
 # pipeline <log> <args...>: gst-launch in the background, PID in GPID
 pipeline() {
     log="$1"
@@ -132,11 +181,15 @@ pipeline secure-decode.log secvidsrc ${BS} location="${D}/clip.enc" index="${D}/
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
     extra-controls="c,secure_session=1" ! identity sleep-time="${HOLD_US}" ! \
     secviddigestsink location="${OUTPUT}/secure.sha256"
+# The hold makes it last about AUs x HOLD_US; a pipeline still there that
+# long after the scan, plus a minute, hangs.
+limit=$(( $(wc -l < "${D}/clip.idx") * HOLD_US / 1000000 + 60 ))
 sleep 5
 hits="$(scan)"
 kill -0 "${GPID}" 2> /dev/null && overlap=1 || overlap=0
-wait "${GPID}"
+reap "${GPID}" "${limit}"
 rc=$?
+[ "${rc}" -ne 124 ] || info_msg "secure decode killed ${limit} s after the scan"
 cat "${OUTPUT}/secure-decode.log"
 info_msg "secure decode rc ${rc}, scan hits ${hits}, scan ended while playing: ${overlap}"
 [ "${rc}" -eq 0 ] && [ "$(wc -l < "${OUTPUT}/secure.sha256")" -eq "$(wc -l < "${D}/clip.idx")" ]
@@ -152,21 +205,21 @@ check_return "scan-after-release"
 # Only the access unit with the marker: the TA decrypts it into a
 # protected buffer, the program exits, the pool goes back to the host.
 head -n 1 "${D}/clip.idx" > "${OUTPUT}/au0.idx"
-"${SVB}/optee_example_secvid" "${D}/clip.enc" "${OUTPUT}/au0.idx" > "${OUTPUT}/cli-au0.txt" 2>&1
+bounded 120 "${OUTPUT}/cli-au0.txt" "${SVB}/optee_example_secvid" "${D}/clip.enc" "${OUTPUT}/au0.idx"
 hits="$(scan)"
 info_msg "scan after a one-unit decrypt and release: ${hits} hits"
 [ "${hits}" = 0 ]
 check_return "protected-scrubbed-on-release"
 
-"${SVB}/optee_example_secvid" "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
+bounded 120 "${OUTPUT}/cli.txt" "${SVB}/optee_example_secvid" "${D}/clip.enc" "${D}/clip.idx"
 grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
     grep -E '^[0-9]+ [0-9a-f]{64}$' "${OUTPUT}/cli.txt" | cmp -s - "${D}/au.sha256"
 check_return "ta-decrypt-cli"
 
 # shellcheck disable=SC2086
-"${LAUNCH}" -e secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 120 "${OUTPUT}/clear-decode.log" "${LAUNCH}" -e secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
-    secviddigestsink mode=host location="${OUTPUT}/clear.sha256" > "${OUTPUT}/clear-decode.log" 2>&1
+    secviddigestsink mode=host location="${OUTPUT}/clear.sha256"
 rc=$?
 cat "${OUTPUT}/clear-decode.log"
 [ "${rc}" -eq 0 ]
@@ -174,34 +227,7 @@ check_return "clear-decode"
 [ -s "${OUTPUT}/secure.sha256" ] && cmp "${OUTPUT}/secure.sha256" "${OUTPUT}/clear.sha256"
 check_return "secure-decode-matches"
 
-# A refusal must come at once: a pipeline still running after 60 s is
-# killed (rc 124) and fails the case. BusyBox has no timeout(1).
-bounded() {
-    secs="$1"; log="$2"; shift 2
-    "$@" > "${log}" 2>&1 &
-    bpid=$!
-    n=0
-    while kill -0 "${bpid}" 2> /dev/null; do
-        if [ "${n}" -ge "${secs}" ]; then
-            kill -9 "${bpid}"
-            wait "${bpid}"
-            return 124
-        fi
-        sleep 1
-        n=$((n + 1))
-    done
-    wait "${bpid}"
-}
-
-# A refusal counts only when the decoder element raised it: a pipeline
-# that never got built (unknown element or property) also exits non-zero.
-refused_by_decoder() {
-    rc="$1"; log="$2"
-    [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] &&
-        grep -qE "ERROR: from element /GstPipeline:pipeline[0-9]*/${DEC}:${DEC}[0-9]*:" "${log}"
-}
-
-# Unbounded, a decode that hangs would take the job (and its restore) down.
+# Each repeat within 60 s (rc 124 otherwise).
 bad=0
 i=1
 while [ "${i}" -le "${REPEAT}" ]; do
@@ -249,33 +275,33 @@ refused_by_decoder "${rc}" "${OUTPUT}/secure-unprotected.log"
 check_return "secure-session-unprotected-refused"
 
 # shellcheck disable=SC2086
-"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 60 "${OUTPUT}/heap-missing.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-dma-heap=nosuch ! \
-    fakesink > "${OUTPUT}/heap-missing.log" 2>&1
+    fakesink
 rc=$?
 cat "${OUTPUT}/heap-missing.log"
 [ "${rc}" -ne 0 ] && grep -q "cannot open DMA heap" "${OUTPUT}/heap-missing.log"
 check_return "dma-heap-missing-refused"
 # shellcheck disable=SC2086
-"${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
+bounded 60 "${OUTPUT}/heap-mmap.log" "${LAUNCH}" secvidsrc ${BS} mode=clear location="${D}/clip.x" index="${D}/clip.idx" caps="${H264}" ! \
     "${DEC}" output-io-mode=dmabuf-import capture-io-mode=mmap capture-dma-heap=system ! \
-    fakesink > "${OUTPUT}/heap-mmap.log" 2>&1
+    fakesink
 rc=$?
 cat "${OUTPUT}/heap-mmap.log"
 [ "${rc}" -ne 0 ] && grep -q "capture-dma-heap needs capture-io-mode=dmabuf-import" "${OUTPUT}/heap-mmap.log"
 check_return "dma-heap-needs-import"
 
-"${LAUNCH}" -e secvidsrc location="${D}/raw.enc" index="${D}/raw.idx" caps="${RAW}" ! \
+bounded 120 "${OUTPUT}/secure-encode.log" "${LAUNCH}" -e secvidsrc location="${D}/raw.enc" index="${D}/raw.idx" caps="${RAW}" ! \
     "${ENC}" output-io-mode=dmabuf-import capture-dma-heap="${PROT}" \
     extra-controls="c,secure_session=1" ! \
-    secviddigestsink location="${OUTPUT}/enc-secure.sha256" > "${OUTPUT}/secure-encode.log" 2>&1
+    secviddigestsink location="${OUTPUT}/enc-secure.sha256"
 rc=$?
 cat "${OUTPUT}/secure-encode.log"
 [ "${rc}" -eq 0 ] && [ -s "${OUTPUT}/enc-secure.sha256" ]
 check_return "secure-encode"
-"${LAUNCH}" -e secvidsrc mode=clear location="${D}/raw.x" index="${D}/raw.idx" caps="${RAW}" ! \
+bounded 120 "${OUTPUT}/clear-encode.log" "${LAUNCH}" -e secvidsrc mode=clear location="${D}/raw.x" index="${D}/raw.idx" caps="${RAW}" ! \
     "${ENC}" output-io-mode=dmabuf-import capture-dma-heap=system ! \
-    secviddigestsink mode=host location="${OUTPUT}/enc-clear.sha256" > "${OUTPUT}/clear-encode.log" 2>&1
+    secviddigestsink mode=host location="${OUTPUT}/enc-clear.sha256"
 rc=$?
 cat "${OUTPUT}/clear-encode.log"
 [ "${rc}" -eq 0 ] && [ -s "${OUTPUT}/enc-clear.sha256" ]
