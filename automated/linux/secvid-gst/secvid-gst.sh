@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
 #
-# Secure media pipeline, step 1: GStreamer (./gst, with the v4l2
-# capture-dma-heap property) and the optee_examples secvid TA and elements
-# (./secvid) decode and encode with Iris in protected DMA-bufs. Cases:
+# Secure media pipeline, step 1: GStreamer (./gst, or the image's, with the
+# v4l2 capture-dma-heap property) and the optee_examples secvid TA and
+# elements (./secvid, or the image's) decode and encode with Iris in
+# protected DMA-bufs. Cases:
 #   prerequisites           the trees, the data and an Iris decoder/encoder
 #   secure-decode           secvidsrc (TA decrypts into the protected heap)
 #                           ! Iris decoder in a secure session, frames in the
@@ -60,23 +61,43 @@ TA_DIR="/lib/optee_armtz"
 PROT="protected,secure-video"
 
 create_out_dir "${OUTPUT}"
-for f in ./gst/bin/gst-launch-1.0 ./secvid/bin/optee_example_secvid \
-         ./secvid/lib/gstreamer-1.0/libgstsecvid.so ./kcore-scan \
+if [ -d ./gst ]; then
+    G="$(pwd)/gst"
+    GB="${G}/bin"
+    SVB=./secvid/bin
+    SVTA=./secvid/ta
+    SVPLUG=./secvid/lib/gstreamer-1.0/libgstsecvid.so
+    OWN_TA=1
+    export LD_LIBRARY_PATH="${G}/lib"
+    export GST_PLUGIN_SYSTEM_PATH="${G}/lib/gstreamer-1.0"
+    GST_PLUGIN_PATH="$(pwd)/secvid/lib/gstreamer-1.0"
+    export GST_PLUGIN_PATH
+    export GST_PLUGIN_SCANNER="${G}/libexec/gstreamer-1.0/gst-plugin-scanner"
+else
+    # The image carries GStreamer with capture-dma-heap and secvid.
+    GB=/usr/bin
+    SVB=/usr/bin
+    SVTA=/usr/share/secvid/ta
+    SVPLUG=/usr/lib/gstreamer-1.0/libgstsecvid.so
+    OWN_TA=""
+fi
+export GST_REGISTRY="${OUTPUT}/registry.bin"
+for f in "${GB}/gst-launch-1.0" "${SVB}/optee_example_secvid" "${SVPLUG}" "${SVTA}" ./kcore-scan \
          "${D}/clip.enc" "${D}/clip.idx" "${D}/clip.x" "${D}/raw.enc" "${D}/marker.x"; do
     [ -e "${f}" ] || { info_msg "missing ${f}"; report_fail "prerequisites"; exit 0; }
 done
-G="$(pwd)/gst"
-export LD_LIBRARY_PATH="${G}/lib"
-export GST_PLUGIN_SYSTEM_PATH="${G}/lib/gstreamer-1.0"
-export GST_PLUGIN_PATH="$(pwd)/secvid/lib/gstreamer-1.0"
-export GST_REGISTRY="${OUTPUT}/registry.bin"
-export GST_PLUGIN_SCANNER="${G}/libexec/gstreamer-1.0/gst-plugin-scanner"
-LAUNCH="${G}/bin/gst-launch-1.0"
-cp ./secvid/ta/*.ta "${TA_DIR}/"
-DEC="$("${G}/bin/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264dec' | head -n 1)"
-ENC="$("${G}/bin/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264enc' | head -n 1)"
+LAUNCH="${GB}/gst-launch-1.0"
+if [ -n "${OWN_TA}" ]; then
+    cp "${SVTA}"/*.ta "${TA_DIR}/" || { report_fail "prerequisites"; exit 0; }
+fi
+DEC="$("${GB}/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264dec' | head -n 1)"
+ENC="$("${GB}/gst-inspect-1.0" video4linux2 2>/dev/null | grep -o 'v4l2[a-z0-9]*h264enc' | head -n 1)"
 info_msg "decoder ${DEC:-none}, encoder ${ENC:-none}"
-"${G}/bin/gst-inspect-1.0" secvid > /dev/null 2>&1 || DEC=""
+"${GB}/gst-inspect-1.0" secvid > /dev/null 2>&1 || DEC=""
+if [ -n "${DEC}" ] && ! "${GB}/gst-inspect-1.0" "${DEC}" 2>/dev/null | grep -q capture-dma-heap; then
+    info_msg "no capture-dma-heap on ${DEC}"
+    DEC=""
+fi
 if [ -z "${DEC}" ] || [ -z "${ENC}" ]; then
     report_fail "prerequisites"
     exit 0
@@ -131,13 +152,13 @@ check_return "scan-after-release"
 # Only the access unit with the marker: the TA decrypts it into a
 # protected buffer, the program exits, the pool goes back to the host.
 head -n 1 "${D}/clip.idx" > "${OUTPUT}/au0.idx"
-./secvid/bin/optee_example_secvid "${D}/clip.enc" "${OUTPUT}/au0.idx" > "${OUTPUT}/cli-au0.txt" 2>&1
+"${SVB}/optee_example_secvid" "${D}/clip.enc" "${OUTPUT}/au0.idx" > "${OUTPUT}/cli-au0.txt" 2>&1
 hits="$(scan)"
 info_msg "scan after a one-unit decrypt and release: ${hits} hits"
 [ "${hits}" = 0 ]
 check_return "protected-scrubbed-on-release"
 
-./secvid/bin/optee_example_secvid "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
+"${SVB}/optee_example_secvid" "${D}/clip.enc" "${D}/clip.idx" > "${OUTPUT}/cli.txt" 2>&1
 grep -q '^non-secure output refused' "${OUTPUT}/cli.txt" &&
     grep -E '^[0-9]+ [0-9a-f]{64}$' "${OUTPUT}/cli.txt" | cmp -s - "${D}/au.sha256"
 check_return "ta-decrypt-cli"
@@ -280,4 +301,4 @@ if dmesg | tail -n "+$((DMESG0 + 1))" | grep -E -q "Unable to handle kernel|Inte
 else
     report_pass "host-no-oops"
 fi
-rm -f "${TA_DIR}/1b7d45ae-0f97-4ee8-bdeb-f05a852de180.ta"
+[ -z "${OWN_TA}" ] || rm -f "${TA_DIR}/1b7d45ae-0f97-4ee8-bdeb-f05a852de180.ta"
